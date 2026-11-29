@@ -469,6 +469,8 @@ per task via the manifest `engine` field. Defaults are deliberate:
   The model prefix picks the plan: `openrouter/` (per token),
   `zai-coding-plan/`, `opencode-go/` (OpenCode Go) and `otari/` (Otari Go,
   max 3 parallel requests). Name the plan when pitching the engine ask.
+  Set effort in the model ID (`openrouter/<model>#high`); OpenCode 2.4
+  dropped `--variant`, which fails at launch.
   Validate a model new to you with a trivial one-task manifest before
   trusting it with a batch.
 - Small/flash-class models are the first to choke on long conversational or

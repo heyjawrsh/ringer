@@ -11,11 +11,7 @@
         "result.json"
       ],
       "engine": "opencode",
-      "model": "openrouter/<CURRENT-FRONTIER-MODEL-ID>",
-      "engine_args": [
-        "--variant",
-        "high"
-      ],
+      "model": "openrouter/<CURRENT-FRONTIER-MODEL-ID>#high",
       "task_type": "research",
       "timeout_s": 900,
       "verified": "the result includes each requested claim exactly once, uses the required fields and statuses, and any included citations match files in the allowed source directory"
@@ -28,11 +24,7 @@
         "result.json"
       ],
       "engine": "opencode",
-      "model": "openrouter/<CURRENT-QWEN-MODEL-ID>",
-      "engine_args": [
-        "--variant",
-        "high"
-      ],
+      "model": "openrouter/<CURRENT-QWEN-MODEL-ID>#high",
       "task_type": "research",
       "timeout_s": 900,
       "verified": "the result includes each requested claim exactly once, uses the required fields and statuses, and any included citations match files in the allowed source directory"

@@ -152,7 +152,8 @@ model_report_regex = "(?m)^model:[ \\t]*([^ \\t\\r\\n]+)[ \\t]*\\r?$"
 # OpenRouter key where your OpenCode version expects it — commonly
 # ~/.local/share/opencode/auth.json ({"openrouter": {"type": "api", "key": "..."}});
 # confirm the path with your installed CLI.
-# Per-task engine_args can set reasoning effort ("--variant", "low|high|max").
+# Set reasoning effort in the model ID ("openrouter/<model>#high"); OpenCode 2.4
+# dropped --variant, which now fails at launch.
 # Other plans ride the same engine block; only the model prefix changes:
 # "opencode-go/<model>" (OpenCode Go), "zai-coding-plan/<model>" (Z.ai), and
 # "otari/<selector>" (Otari Go, e.g. otari/z-ai/glm-5.3). Otari is a custom
