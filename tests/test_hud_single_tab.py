@@ -2,10 +2,15 @@
 """Persistent HUD opener behavior."""
 from __future__ import annotations
 
+import contextlib
+import io
+import os
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -35,6 +40,42 @@ def config(root: Path) -> AppConfig:
 
 
 class HudSingleTabTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # These tests fake the spawn, so they lift the switch the test runner sets.
+        lifted = mock.patch.dict(os.environ, {"RINGER_NO_HUD": ""})
+        lifted.start()
+        self.addCleanup(lifted.stop)
+
+    def test_no_hud_switch_prints_url_and_starts_nothing(self) -> None:
+        output = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.dict(os.environ, {"RINGER_NO_HUD": "1"}),
+            mock.patch.object(ringer, "hud_is_alive") as alive,
+            mock.patch.object(ringer.subprocess, "Popen") as popen,
+            mock.patch.object(ringer, "open_in_browser") as opener,
+            contextlib.redirect_stdout(output),
+        ):
+            ensure_hud_running(config(Path(temp)), open_browser=True)
+        popen.assert_not_called()
+        opener.assert_not_called()
+        alive.assert_not_called()
+        self.assertEqual("Ringside: http://127.0.0.1:8700 (not started: RINGER_NO_HUD=1)\n", output.getvalue())
+
+    def test_spawned_hud_gets_the_runs_config(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cfg = replace(config(root), path=root / "config.toml")
+            with (
+                mock.patch.object(ringer, "hud_is_alive", side_effect=[False, True, True]),
+                mock.patch.object(ringer.subprocess, "Popen") as popen,
+                mock.patch.object(ringer, "open_in_browser"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                ensure_hud_running(cfg, open_browser=False)
+        argv = popen.call_args.args[0]
+        self.assertEqual(["--config", str(root / "config.toml"), "hud"], argv[2:5])
+
     def test_already_alive_does_not_open_browser(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             opened: list[str] = []

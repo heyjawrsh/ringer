@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -35,6 +36,10 @@ class HudReuseTabTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.config = hud_config(self.root)
         self.output = io.StringIO()
+        # These tests fake the spawn, so they lift the switch the test runner sets.
+        lifted = mock.patch.dict(os.environ, {"RINGER_NO_HUD": ""})
+        lifted.start()
+        self.addCleanup(lifted.stop)
         for name, value in (("hud_is_alive", True), ("hud_is_healthy", True)):
             if not hasattr(ringer, name):  # hud_is_healthy exists only on newer checkouts
                 continue

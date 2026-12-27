@@ -11018,14 +11018,20 @@ def ensure_hud_running(config: AppConfig, *, open_browser: bool) -> None:
     """
     port = config.hud_port
     url = f"http://127.0.0.1:{port}"
+    # Test runs and CI set this so a run never leaves a detached HUD behind.
+    if os.environ.get("RINGER_NO_HUD") == "1":
+        print(f"Ringside: {url} (not started: RINGER_NO_HUD=1)", flush=True)
+        return
     already_alive = hud_is_alive(port)
     if not already_alive:
         log_path = config.state_dir / "hud.log"
+        # The HUD must watch the same state dir as this run, so pass an explicit --config on.
+        config_args = ["--config", str(config.path)] if config.path is not None else []
         with contextlib.suppress(Exception):
             log_path.parent.mkdir(parents=True, exist_ok=True)
             with log_path.open("ab") as log_file:
                 subprocess.Popen(
-                    [sys.executable, str(Path(__file__).resolve()), "hud", "--no-open", "--port", str(port)],
+                    [sys.executable, str(Path(__file__).resolve()), *config_args, "hud", "--no-open", "--port", str(port)],
                     stdout=log_file,
                     stderr=log_file,
                     stdin=subprocess.DEVNULL,
