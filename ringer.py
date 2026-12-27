@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import errno
 import hashlib
 import json
 import mimetypes
@@ -14,6 +15,7 @@ import shlex
 import signal
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 
@@ -4271,15 +4273,23 @@ class ArtifactRenderer:
         task_key: str,
         force: bool = False,
     ) -> None:
-        stat = source_path.stat()
-        cache_key = (source_path.resolve(), wrapper_path)
-        current = (stat.st_mtime_ns, stat.st_size)
+        worker_log = source_path.name == "worker.log" or source_path.name.endswith(".worker.log")
+        try:
+            info = source_path.lstat() if worker_log else source_path.stat()
+        except OSError:
+            if worker_log:
+                return
+            raise
+        cache_key = (source_path.absolute() if worker_log else source_path.resolve(), wrapper_path)
+        if worker_log and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+            force = True
+        current = (info.st_mtime_ns, info.st_size)
         if not force and wrapper_path.exists() and self._wrapper_cache.get(cache_key) == current:
             return
 
         html = render_file_wrapper_html(
             source_path=source_path,
-            source_stat=stat,
+            source_stat=info,
             run_name=run_name,
             task_key=task_key,
         )
@@ -4297,10 +4307,13 @@ def render_file_wrapper_html(
     size = int(source_stat.st_size)
     truncated = size > ARTIFACT_WRAPPER_TAIL_BYTES
     start = max(0, size - ARTIFACT_WRAPPER_TAIL_BYTES)
-    with source_path.open("rb") as fh:
-        if start:
-            fh.seek(start)
-        raw = fh.read()
+    if source_path.name == "worker.log" or source_path.name.endswith(".worker.log"):
+        raw = read_worker_log_tail(source_path, ARTIFACT_WRAPPER_TAIL_BYTES)
+    else:
+        with source_path.open("rb") as fh:
+            if start:
+                fh.seek(start)
+            raw = fh.read()
     content = raw.decode("utf-8", errors="replace")
     source_mtime = datetime.fromtimestamp(source_stat.st_mtime).astimezone().strftime(
         "%Y-%m-%d %H:%M:%S %Z"
@@ -8901,52 +8914,63 @@ class RingerRunner:
         async with self.semaphore:
             with self.lock:
                 runtime.started_at_monotonic = time.monotonic()
-            prepared, prepare_error = await self._prepare_taskdir(runtime)
-            if not prepared:
-                await self._record_prepare_error(runtime, prepare_error or "taskdir preparation failed")
-                return
-            current_spec = runtime.task.spec
-            max_attempts = runtime.task.max_attempts
-            for attempt in range(1, max_attempts + 1):
-                retrying = attempt > 1
-                with self.lock:
-                    runtime.attempts = attempt
-                    runtime.status = "retrying" if retrying else "running"
-                attempt_started = time.monotonic()
-                worker = await self._run_worker(runtime, current_spec, attempt)
-                with self.lock:
-                    runtime.worker_pid = None
-                    runtime.status = "verifying"
-                    if worker.tokens is not None:
-                        runtime.tokens = (runtime.tokens or 0) + worker.tokens
-                verify = await self.verifier.verify(runtime.task, runtime.taskdir)
-                verdict = verdict_for(worker, verify)
-                with self.lock:
-                    runtime.last_check_returncode = verify.check_returncode
-                    runtime.last_check_timed_out = verify.check_timed_out
-                    runtime.last_check_output = verify.raw_output_excerpt
-                duration_ms = int((time.monotonic() - attempt_started) * 1000)
-                self._log_attempt(runtime, current_spec, retrying, worker, verify, verdict, duration_ms)
-                if verdict == "PASS":
-                    self._harvest_deliverables_on_pass(runtime)
+            try:
+                prepared, prepare_error = await self._prepare_taskdir(runtime)
+                if not prepared:
+                    await self._record_prepare_error(runtime, prepare_error or "taskdir preparation failed")
+                    return
+                current_spec = runtime.task.spec
+                max_attempts = runtime.task.max_attempts
+                for attempt in range(1, max_attempts + 1):
+                    retrying = attempt > 1
                     with self.lock:
-                        runtime.status = "pass"
+                        runtime.attempts = attempt
+                        runtime.status = "retrying" if retrying else "running"
+                    attempt_started = time.monotonic()
+                    worker = await self._run_worker(runtime, current_spec, attempt)
+                    with self.lock:
+                        runtime.worker_pid = None
+                        runtime.status = "verifying"
+                        if worker.tokens is not None:
+                            runtime.tokens = (runtime.tokens or 0) + worker.tokens
+                    verify = await self.verifier.verify(runtime.task, runtime.taskdir)
+                    verdict = verdict_for(worker, verify)
+                    with self.lock:
+                        runtime.last_check_returncode = verify.check_returncode
+                        runtime.last_check_timed_out = verify.check_timed_out
+                        runtime.last_check_output = verify.raw_output_excerpt
+                    duration_ms = int((time.monotonic() - attempt_started) * 1000)
+                    self._log_attempt(runtime, current_spec, retrying, worker, verify, verdict, duration_ms)
+                    if verdict == "PASS":
+                        self._harvest_deliverables_on_pass(runtime)
+                        with self.lock:
+                            runtime.status = "pass"
+                            runtime.final_verdict = verdict
+                            runtime.ended_at_monotonic = time.monotonic()
+                        await self._cleanup_worktree_on_pass(runtime)
+                        return
+                    if attempt < max_attempts and verdict in {"FAIL", "TIMEOUT"}:
+                        failure_context = build_failure_context(runtime.log_path, verify.raw_output_excerpt)
+                        current_spec = (
+                            f"{runtime.task.spec}\n\n"
+                            f"Previous attempt failed: {failure_context}. Fix it."
+                        )
+                        continue
+                    with self.lock:
+                        runtime.status = "fail"
                         runtime.final_verdict = verdict
                         runtime.ended_at_monotonic = time.monotonic()
-                    await self._cleanup_worktree_on_pass(runtime)
                     return
-                if attempt < max_attempts and verdict in {"FAIL", "TIMEOUT"}:
-                    failure_context = build_failure_context(runtime.log_path, verify.raw_output_excerpt)
-                    current_spec = (
-                        f"{runtime.task.spec}\n\n"
-                        f"Previous attempt failed: {failure_context}. Fix it."
-                    )
-                    continue
+            except WorkerLogRefused as exc:
+                error = f"worker log refused ({exc})"
                 with self.lock:
+                    runtime.attempts = runtime.attempts or 1
+                    runtime.worker_pid = None
                     runtime.status = "fail"
-                    runtime.final_verdict = verdict
+                    runtime.final_verdict = "ERROR"
+                    runtime.setup_error = error
                     runtime.ended_at_monotonic = time.monotonic()
-                return
+                print(f"[ringer.py] {error}: {runtime.task.key}", file=sys.stderr)
 
     def _harvest_deliverables_on_pass(self, runtime: TaskRuntime) -> None:
         harvested: list[dict[str, Any]] = []
@@ -8999,7 +9023,7 @@ class RingerRunner:
                 shutil.copy2(source, target)
                 copied_size = target.stat().st_size
             except OSError as exc:
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] deliverable copy failed for {source.name}: {exc}\n",
                 )
@@ -9051,7 +9075,7 @@ class RingerRunner:
             stdout, _ = await proc.communicate()
             if proc.returncode != 0:
                 message = stdout.decode("utf-8", errors="replace")
-                append_text(runtime.log_path, f"[ringer.py] git worktree add failed:\n{message}\n")
+                append_worker_log(runtime.log_path, f"[ringer.py] git worktree add failed:\n{message}\n")
                 return False, message.strip() or "git worktree add failed"
             return True, None
         taskdir.mkdir(parents=True, exist_ok=True)
@@ -9076,7 +9100,7 @@ class RingerRunner:
         stdout, _ = await proc.communicate()
         if proc.returncode != 0:
             message = stdout.decode("utf-8", errors="replace")
-            append_text(runtime.log_path, f"[ringer.py] git worktree remove failed:\n{message}\n")
+            append_worker_log(runtime.log_path, f"[ringer.py] git worktree remove failed:\n{message}\n")
 
     def _snapshot_worktree_reports(self, runtime: TaskRuntime) -> None:
         copied: dict[str, Path] = {}
@@ -9090,7 +9114,7 @@ class RingerRunner:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
             except OSError as exc:
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] report snapshot failed for {report_name}: {exc}\n",
                 )
@@ -9109,12 +9133,16 @@ class RingerRunner:
             runtime.ended_at_monotonic = time.monotonic()
         # The worker log is where every other surface (HUD activity,
         # log_tail, post-mortems) looks first — leave the reason there too.
-        with contextlib.suppress(Exception):
-            append_text(
+        try:
+            append_worker_log(
                 runtime.log_path,
                 f"[ringer.py] task setup failed before any worker could "
                 f"spawn: {error}\n",
             )
+        except WorkerLogRefused:
+            raise
+        except Exception:
+            pass
         verify = VerifyResult(
             ok=False,
             check_returncode=None,
@@ -9197,8 +9225,6 @@ class RingerRunner:
                 steering_line = "[ringer.py] steering: no profile matched\n"
             with self.lock:
                 runtime.steering = steering_state
-            with contextlib.suppress(Exception):
-                append_text(log_path, steering_line)
         with self.lock:
             runtime.last_worker_command = list(cmd)
         display_cmd = [
@@ -9209,19 +9235,36 @@ class RingerRunner:
             )
             for part in cmd
         ]
-        append_text(
-            log_path,
-            "\n"
-            f"[ringer.py] attempt {attempt} started {datetime.now(timezone.utc).isoformat()}\n"
-            f"[ringer.py] engine: {runtime.task.engine}\n"
-            f"[ringer.py] command: {shell_command_for_display(display_cmd)} < /dev/null\n",
-        )
         capture = RollingBytes(max_bytes=1_000_000)
-        try:
-            log_fh = log_path.open("ab")
-        except OSError as exc:
-            return WorkerResult(returncode=None, timed_out=False, tokens=None, error=str(exc))
-        async with AsyncFileCloser(log_fh):
+
+        @contextlib.asynccontextmanager
+        async def worker_log():
+            # Keep ownership of the attempt's descriptor through every write,
+            # including flush/close, without treating spawn errors as log errors.
+            fd = open_worker_log(log_path)
+            try:
+                log_fh = os.fdopen(fd, "ab")
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise WorkerLogRefused("unwritable") from exc
+            try:
+                async with AsyncFileCloser(log_fh):
+                    yield log_fh
+            except OSError as exc:
+                raise WorkerLogRefused("unwritable") from exc
+
+        async with worker_log() as log_fh:
+            if self.config.steering.dir is not None:
+                log_fh.write(steering_line.encode("utf-8", errors="replace"))
+            header = (
+                "\n"
+                f"[ringer.py] attempt {attempt} started {datetime.now(timezone.utc).isoformat()}\n"
+                f"[ringer.py] engine: {runtime.task.engine}\n"
+                f"[ringer.py] command: {shell_command_for_display(display_cmd)} < /dev/null\n"
+            )
+            log_fh.write(header.encode("utf-8", errors="replace"))
+            log_fh.flush()
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -9240,30 +9283,60 @@ class RingerRunner:
                 runtime.worker_pid = proc.pid
             self.active_processes[proc.pid] = proc
             reader = asyncio.create_task(self._tee_stream(proc, log_fh, capture))
+            waiter = asyncio.create_task(proc.wait())
             timed_out = False
+            deadline = time.monotonic() + runtime.task.timeout_s
             try:
-                await asyncio.wait_for(proc.wait(), timeout=runtime.task.timeout_s)
-            except asyncio.TimeoutError:
-                timed_out = True
-                terminate_process_group(proc)
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    kill_process_group(proc)
-                    await proc.wait()
-            try:
-                await asyncio.wait_for(reader, timeout=5)
-            except asyncio.TimeoutError:
-                reader.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
+                # Observe output failures immediately, even while the worker is sleeping.
+                done, _ = await asyncio.wait(
+                    (reader, waiter), timeout=runtime.task.timeout_s,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if reader in done:
                     await reader
-            self.active_processes.pop(proc.pid, None)
-        output_tail = capture.text()
-        tokens = parse_token_count(output_tail, engine.token_regex)
-        reported_model = parse_reported_model(output_tail, engine.model_report_regex)
-        if timed_out:
-            append_text(log_path, f"\n[ringer.py] worker timed out after {runtime.task.timeout_s}s\n")
-        append_text(log_path, f"[ringer.py] attempt {attempt} exited rc={proc.returncode}\n")
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(waiter), timeout=max(0, deadline - time.monotonic())
+                    )
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    terminate_process_group(proc)
+                    try:
+                        await asyncio.wait_for(asyncio.shield(waiter), timeout=5)
+                    except asyncio.TimeoutError:
+                        kill_process_group(proc)
+                        await waiter
+                try:
+                    await asyncio.wait_for(reader, timeout=5)
+                except asyncio.TimeoutError:
+                    reader.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await reader
+            except OSError as exc:
+                kill_process_group(proc)
+                # Drain the killed worker's pipe so a paused stdout transport
+                # cannot keep Process.wait() pending after a logging failure.
+                await proc.communicate()
+                raise WorkerLogRefused("unwritable") from exc
+            finally:
+                for pending in (reader, waiter):
+                    if not pending.done():
+                        pending.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, OSError):
+                        await pending
+                # Cancellation leaves live workers registered for run()'s
+                # existing signal cleanup to terminate and reap.
+                if proc.returncode is not None:
+                    self.active_processes.pop(proc.pid, None)
+            output_tail = capture.text()
+            tokens = parse_token_count(output_tail, engine.token_regex)
+            reported_model = parse_reported_model(output_tail, engine.model_report_regex)
+            if timed_out:
+                log_fh.write(
+                    f"\n[ringer.py] worker timed out after {runtime.task.timeout_s}s\n".encode("utf-8")
+                )
+            log_fh.write(f"[ringer.py] attempt {attempt} exited rc={proc.returncode}\n".encode("utf-8"))
+            log_fh.flush()
         return WorkerResult(
             returncode=proc.returncode,
             timed_out=timed_out,
@@ -9313,12 +9386,16 @@ class RingerRunner:
         stamped_model = reported_model or resolved_model
         expected_model = resolved_model if mismatch else None
         if mismatch:
-            with contextlib.suppress(Exception):
-                append_text(
+            try:
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] identity: harness reported {reported_model} "
                     f"but manifest/config expected {resolved_model}\n",
                 )
+            except WorkerLogRefused:
+                raise
+            except Exception:
+                pass
         reasoning_effort = effective_reasoning_effort_from_command(
             runtime.last_worker_command
         )
@@ -9334,7 +9411,7 @@ class RingerRunner:
             notes_parts.append(f"missing_expect_files={json.dumps(list(verify.missing_files))}")
         notes_parts.append("raw_check_output_first_2000_chars:")
         notes_parts.append(verify.raw_output_excerpt)
-        with contextlib.suppress(Exception):
+        try:
             self._write_steering_observation(
                 runtime,
                 resolved_model=stamped_model,
@@ -9344,6 +9421,10 @@ class RingerRunner:
                 verdict=verdict,
                 duration_ms=duration_ms,
             )
+        except WorkerLogRefused:
+            raise
+        except Exception:
+            pass
         self.logger.log_attempt(
             {
                 "run_id": self.run_id,
@@ -9424,11 +9505,15 @@ class RingerRunner:
             )
             append_text(path, json.dumps(row, sort_keys=True) + "\n")
         except Exception as exc:
-            with contextlib.suppress(Exception):
-                append_text(
+            try:
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] steering: observation write failed {exc}\n",
                 )
+            except WorkerLogRefused:
+                raise
+            except Exception:
+                pass
 
     def _task_runtime(self, task: TaskSpec) -> TaskRuntime:
         taskdir = self._taskdir(task)
@@ -9771,46 +9856,113 @@ def read_dashboard_html() -> str:
         return MINIMAL_DASHBOARD_HTML
 
 
-def tail_lines(path: Path, line_count: int) -> list[str]:
-    if line_count <= 0 or not path.exists():
-        return []
+class WorkerLogRefused(Exception):
+    """A worker log could not safely be opened or written."""
+
+
+# macOS and Linux, the supported runtimes, have all three flags. Windows has
+# none of them: there the helpers still refuse a non-regular or hard-linked log
+# after opening it, but cannot refuse a symlink. O_BINARY (Windows only) keeps
+# the log's bytes untranslated, as the binary-mode opens these helpers replace did.
+WORKER_LOG_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+WORKER_LOG_OPEN_FLAGS = (
+    getattr(os, "O_NOFOLLOW", 0)
+    | WORKER_LOG_NONBLOCK
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+
+
+def open_worker_log(path: Path) -> int:
+    fd = None
     try:
-        with path.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - 8192))
-            data = fh.read()
-    except OSError:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | WORKER_LOG_OPEN_FLAGS, 0o600)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise WorkerLogRefused("not a regular file")
+        if info.st_nlink != 1:
+            raise WorkerLogRefused("hard-linked")
+        if WORKER_LOG_NONBLOCK:
+            os.set_blocking(fd, True)
+        result, fd = fd, None
+        return result
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            reason = "symlink"
+        elif exc.errno in (errno.EISDIR, errno.ENXIO, errno.ENODEV, errno.EOPNOTSUPP):
+            reason = "not a regular file"
+        else:
+            reason = "unwritable"
+        raise WorkerLogRefused(reason) from exc
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def append_worker_log(path: Path, text: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise WorkerLogRefused("unwritable") from exc
+    fd = open_worker_log(path)
+    try:
+        data = memoryview(text.encode("utf-8", errors="replace"))
+        while data:
+            written = os.write(fd, data)
+            if written <= 0:
+                raise WorkerLogRefused("unwritable")
+            data = data[written:]
+    except OSError as exc:
+        raise WorkerLogRefused("unwritable") from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError as exc:
+            raise WorkerLogRefused("unwritable") from exc
+
+
+def read_worker_log_tail(path: Path, max_bytes: int) -> bytes:
+    if max_bytes <= 0:
+        return b""
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | WORKER_LOG_OPEN_FLAGS)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return b""
+        os.lseek(fd, max(0, info.st_size - max_bytes), os.SEEK_SET)
+        chunks = []
+        remaining = min(info.st_size, max_bytes)
+        while remaining:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    except (WorkerLogRefused, OSError):
+        return b""
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def tail_lines(path: Path, line_count: int) -> list[str]:
+    if line_count <= 0:
         return []
+    data = read_worker_log_tail(path, 8192)
     text = data.decode("utf-8", errors="replace")
     return text.splitlines()[-line_count:]
 
 
 def tail_file_text(path: Path, max_bytes: int) -> str:
-    if max_bytes <= 0 or not path.exists():
-        return ""
-    try:
-        with path.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - max_bytes))
-            data = fh.read()
-    except OSError:
-        return ""
-    return data.decode("utf-8", errors="replace")
+    return read_worker_log_tail(path, max_bytes).decode("utf-8", errors="replace")
 
 
 def tail_text(path: Path, max_bytes: int = 6000, line_count: int = 40) -> str:
-    if not path.exists():
-        return ""
-    try:
-        with path.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - max_bytes))
-            data = fh.read()
-    except OSError:
-        return ""
+    data = read_worker_log_tail(path, max_bytes)
     return "\n".join(data.decode("utf-8", errors="replace").splitlines()[-line_count:])
 
 
