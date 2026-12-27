@@ -508,6 +508,10 @@
       state.frameKey = key;
       state.frameContent = html;
       const iframe = document.createElement("iframe");
+      iframe.setAttribute(
+        "sandbox",
+        "allow-same-origin allow-popups allow-popups-to-escape-sandbox",
+      );
       iframe.title = `${a.name} output preview`;
       iframe.srcdoc = html;
       $("frame-wrap").replaceChildren(iframe);
@@ -520,8 +524,8 @@
       );
     }
   }
-  // Same-origin local output documents have always been executable previews.
-  // Retain their DOM nodes so scripts, scroll position and disclosures survive polling.
+  // Previews are sandboxed without scripts, so worker output cannot call the HUD API.
+  // Retain their DOM nodes so scroll position and disclosures survive polling.
   function morphPreview(have, want) {
     if (have.nodeType === 1) {
       for (const name of have.getAttributeNames())

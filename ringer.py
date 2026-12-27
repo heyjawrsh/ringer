@@ -5505,21 +5505,82 @@ def read_active_runs_file() -> dict[str, Any]:
     return read_json_object(active_runs_path(), {})
 
 
+@contextlib.contextmanager
+def _artifact_open_checked(artifact_root, relative_parts):
+    """Hold a no-follow directory chain and its regular leaf until the caller finishes."""
+    import stat
+
+    if not relative_parts or any(
+        not isinstance(part, str) or part in ("", ".", "..") or "/" in part or "\0" in part
+        for part in relative_parts
+    ):
+        raise FileNotFoundError
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with contextlib.ExitStack() as stack:
+        # The root itself is trusted and may have symlinked ancestors. Below it,
+        # every lookup is relative to an open, checked directory, never a path.
+        parent_fd = os.open(artifact_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        stack.callback(os.close, parent_fd)
+        for index, part in enumerate(relative_parts):
+            final = index == len(relative_parts) - 1
+            before = os.lstat(part, dir_fd=parent_fd)
+            expected_type = stat.S_ISREG if final else stat.S_ISDIR
+            if not expected_type(before.st_mode):
+                raise FileNotFoundError
+            fd = os.open(part, flags if final else flags | os.O_DIRECTORY, dir_fd=parent_fd)
+            stack.callback(os.close, fd)
+            opened = os.fstat(fd)
+            if not expected_type(opened.st_mode) or (
+                before.st_dev, before.st_ino
+            ) != (opened.st_dev, opened.st_ino):
+                raise FileNotFoundError
+            parent_fd = fd
+        yield fd
+
+
+def artifact_is_ringer_generated(artifact_root, relative_parts):
+    """Recognize only the fixed generated layouts, with no links below the root."""
+    def name(value):
+        return value not in (".", "..") and re.fullmatch(r"[A-Za-z0-9._-]+", value) is not None
+
+    def html_name(value):
+        return value.endswith(".html") and name(value[:-5])
+
+    parts = relative_parts
+    if not parts or any(not isinstance(part, str) for part in parts):
+        return False
+    generated = False
+    if len(parts) == 1:
+        generated = parts[0] == "library.json" or html_name(parts[0])
+    elif len(parts) == 2 and parts[0] == "live":
+        generated = html_name(parts[1])
+    elif len(parts) == 3 and name(parts[1]):
+        if parts[0] == "versions":
+            generated = html_name(parts[2])
+        elif parts[0] == "view" and parts[2].endswith(".html"):
+            stem = parts[2][:-5]
+            generated = any(
+                stem[index:index + 2] == "--" and name(stem[:index]) and name(stem[index + 2:])
+                for index in range(len(stem) - 1)
+            )
+    if not generated:
+        return False
+    try:
+        with _artifact_open_checked(artifact_root, parts):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 def resolve_artifact_http_path(artifact_root: Path, request_path: str) -> Path | None:
-    if request_path == "/artifacts/library.json":
-        relative = "library.json"
-    elif request_path.startswith("/artifacts/"):
-        relative = request_path[len("/artifacts/") :]
-    else:
+    if not request_path.startswith("/artifacts/"):
         return None
-    if not relative:
+    parts = urllib.parse.unquote(request_path[len("/artifacts/") :]).split("/")
+    if any(part in ("", ".", "..") or "\0" in part for part in parts):
         return None
-    decoded = urllib.parse.unquote(relative)
-    root = artifact_root.resolve()
-    candidate = (root / decoded).resolve()
-    if candidate == root or root not in candidate.parents:
-        return None
-    return candidate
+    # Preserve the lexical location; serving must use _artifact_open_checked,
+    # not reopen this pathname or resolve links below the trusted root.
+    return artifact_root.resolve().joinpath(*parts)
 
 
 def task_log_path_from_state(state_path: Path, task_key: str) -> Path | None:
@@ -5570,23 +5631,40 @@ def hud_task_log_path(state_dir: Path, run_id: str, task_key: str) -> Path | Non
 
 
 def serve_artifact_path(handler: BaseHTTPRequestHandler, artifact_root: Path, path: str) -> bool:
-    artifact_path = resolve_artifact_http_path(artifact_root, path)
-    if artifact_path is None:
+    if not path.startswith("/artifacts/"):
         return False
+    relative_parts = urllib.parse.unquote(path[len("/artifacts/") :]).split("/")
+    generated = False
     try:
-        if not artifact_path.is_file():
-            raise FileNotFoundError
-        body = artifact_path.read_bytes()
-    except (FileNotFoundError, OSError):
-        handler.send_error(HTTPStatus.NOT_FOUND)
-        return True
-    send_response_body(
-        handler,
-        HTTPStatus.OK,
-        body,
-        content_type=artifact_content_type(artifact_path),
-        no_store=True,
-    )
+        with contextlib.ExitStack() as stack:
+            try:
+                fd = stack.enter_context(_artifact_open_checked(artifact_root, relative_parts))
+            except (OSError, ValueError):
+                fd = None
+            # Hold the checked file AND directory chain before classification.
+            # Even a replacement immediately after the helper returns cannot
+            # change the bytes we serve. Never reopen the classified path.
+            generated = artifact_is_ringer_generated(artifact_root, relative_parts)
+            if fd is None:
+                raise FileNotFoundError
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                body = stream.read()
+        status = HTTPStatus.OK
+        content_type = artifact_content_type(Path(relative_parts[-1]))
+    except (OSError, ValueError):
+        status = HTTPStatus.NOT_FOUND
+        body = b"Not Found\n"
+        content_type = "text/plain; charset=utf-8"
+        generated = False
+    handler.send_response(status)
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    if not generated:
+        handler.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
     return True
 
 
