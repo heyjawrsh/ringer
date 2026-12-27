@@ -4159,6 +4159,11 @@ def is_html_artifact(path: Path) -> bool:
     return path.suffix.lower() in {".html", ".htm"}
 
 
+def is_worker_log(path: Path) -> bool:
+    """Whether path names a task's worker log (taskdir or worktree logs dir)."""
+    return path.name == "worker.log" or path.name.endswith(".worker.log")
+
+
 def deliverable_title(path: Path) -> str:
     name = path.name.lower()
     if name == "worker.log":
@@ -4273,7 +4278,7 @@ class ArtifactRenderer:
         task_key: str,
         force: bool = False,
     ) -> None:
-        worker_log = source_path.name == "worker.log" or source_path.name.endswith(".worker.log")
+        worker_log = is_worker_log(source_path)
         try:
             info = source_path.lstat() if worker_log else source_path.stat()
         except OSError:
@@ -4307,7 +4312,7 @@ def render_file_wrapper_html(
     size = int(source_stat.st_size)
     truncated = size > ARTIFACT_WRAPPER_TAIL_BYTES
     start = max(0, size - ARTIFACT_WRAPPER_TAIL_BYTES)
-    if source_path.name == "worker.log" or source_path.name.endswith(".worker.log"):
+    if is_worker_log(source_path):
         raw = read_worker_log_tail(source_path, ARTIFACT_WRAPPER_TAIL_BYTES)
     else:
         with source_path.open("rb") as fh:
@@ -9133,16 +9138,11 @@ class RingerRunner:
             runtime.ended_at_monotonic = time.monotonic()
         # The worker log is where every other surface (HUD activity,
         # log_tail, post-mortems) looks first — leave the reason there too.
-        try:
-            append_worker_log(
-                runtime.log_path,
-                f"[ringer.py] task setup failed before any worker could "
-                f"spawn: {error}\n",
-            )
-        except WorkerLogRefused:
-            raise
-        except Exception:
-            pass
+        append_worker_log(
+            runtime.log_path,
+            f"[ringer.py] task setup failed before any worker could "
+            f"spawn: {error}\n",
+        )
         verify = VerifyResult(
             ok=False,
             check_returncode=None,
@@ -9386,16 +9386,11 @@ class RingerRunner:
         stamped_model = reported_model or resolved_model
         expected_model = resolved_model if mismatch else None
         if mismatch:
-            try:
-                append_worker_log(
-                    runtime.log_path,
-                    f"[ringer.py] identity: harness reported {reported_model} "
-                    f"but manifest/config expected {resolved_model}\n",
-                )
-            except WorkerLogRefused:
-                raise
-            except Exception:
-                pass
+            append_worker_log(
+                runtime.log_path,
+                f"[ringer.py] identity: harness reported {reported_model} "
+                f"but manifest/config expected {resolved_model}\n",
+            )
         reasoning_effort = effective_reasoning_effort_from_command(
             runtime.last_worker_command
         )
@@ -9505,15 +9500,10 @@ class RingerRunner:
             )
             append_text(path, json.dumps(row, sort_keys=True) + "\n")
         except Exception as exc:
-            try:
-                append_worker_log(
-                    runtime.log_path,
-                    f"[ringer.py] steering: observation write failed {exc}\n",
-                )
-            except WorkerLogRefused:
-                raise
-            except Exception:
-                pass
+            append_worker_log(
+                runtime.log_path,
+                f"[ringer.py] steering: observation write failed {exc}\n",
+            )
 
     def _task_runtime(self, task: TaskSpec) -> TaskRuntime:
         taskdir = self._taskdir(task)
@@ -9941,7 +9931,7 @@ def read_worker_log_tail(path: Path, max_bytes: int) -> bytes:
             chunks.append(chunk)
             remaining -= len(chunk)
         return b"".join(chunks)
-    except (WorkerLogRefused, OSError):
+    except OSError:
         return b""
     finally:
         if fd is not None:
