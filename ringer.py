@@ -10285,10 +10285,11 @@ PROCESS_EXIT_POLL_S = 0.05
 async def wait_for_process_exit(proc: asyncio.subprocess.Process, timeout: float | None = None) -> bool:
     """Wait until proc itself has exited; False if timeout passes first.
 
-    On Python 3.12, Process.wait() also waits for every pipe to close, so it
-    never returns while a detached grandchild (setsid, ssh -f) still holds the
-    worker's stdout. returncode is set as soon as the worker is reaped, and
-    asyncio offers no event for that, so poll it.
+    On Python 3.12, a Process.wait() started before the worker exits also
+    waits for every pipe to close, so it does not return while a detached
+    grandchild (setsid, ssh -f) still holds the worker's stdout; only a wait
+    started after the exit returns at once. returncode is set as soon as the
+    worker is reaped, and asyncio offers no event for that, so poll it.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
     while proc.returncode is None:
