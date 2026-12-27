@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import ringer  # noqa: E402
+from tests.test_hud_origin import InMemoryServersCase  # noqa: E402
 
 # Both UIs show worker HTML inline with this sandbox: same origin for styles and
 # images, popups for links, and no scripts.
@@ -28,7 +29,7 @@ def js_function(page, name):
 
 
 class ArtifactSandboxTests(unittest.TestCase):
-    CSP = "sandbox; default-src 'none'"
+    CSP = ringer.WORKER_ARTIFACT_CSP
     ORIGINAL = b"<p>original artifact</p>"
     REPLACEMENT = b"outside replacement bytes"
 
@@ -238,6 +239,64 @@ class ArtifactSandboxTests(unittest.TestCase):
                         if outside.exists():
                             (outside / path.name).unlink()
                             outside.rmdir()
+
+
+class WorkerPageAssetTests(InMemoryServersCase):
+    """A worker HTML page keeps its styling, links and images, and still runs no script."""
+
+    FOLDER = "deliverables/run/task"
+    SIBLINGS = (
+        ("style.css", "style", "text/css"),
+        ("chart.png", "image", "image/png"),
+        ("page2.html", "document", "text/html"),
+    )
+
+    def setUp(self):
+        super().setUp()
+        folder = self.deliverables / "run" / "task"
+        folder.mkdir(parents=True)
+        (folder / "index.html").write_text(
+            '<link rel="stylesheet" href="style.css"><img src="chart.png"><a href="page2.html">next</a>'
+        )
+        (folder / "style.css").write_text("h1 { color: red }")
+        (folder / "chart.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (folder / "page2.html").write_text("<p>page 2</p>")
+
+    def keyed(self, server, name):
+        return f"/k/{server.access.artifact_key}/artifacts/{self.FOLDER}/{name}"
+
+    def served_csp(self, server):
+        head, _ = self.exchange(server, "GET", self.keyed(server, "index.html"), [("Host", f"127.0.0.1:{server.port}")])
+        policy = next(line.split(b":", 1)[1].decode().strip() for line in head.split(b"\r\n")
+                      if line.lower().startswith(b"content-security-policy:"))
+        return {part.split()[0]: part.split()[1:] for part in policy.split(";") if part.strip()}
+
+    def test_the_page_sandbox_keeps_its_origin_and_allows_no_script_form_popup_or_navigation(self):
+        for server, _ in self.servers:
+            with self.subTest(server=type(server).__name__):
+                directives = self.served_csp(server)
+                # Only the origin is relaxed; every other sandbox flag (scripts, forms,
+                # popups, top navigation, plugins) stays set.
+                self.assertEqual(directives["sandbox"], ["allow-same-origin"])
+                self.assertEqual(directives["default-src"], ["'none'"])
+                for absent in ("script-src", "script-src-elem", "script-src-attr", "object-src",
+                               "frame-src", "child-src", "connect-src", "form-action"):
+                    self.assertNotIn(absent, directives)  # falls back to default-src 'none'
+                self.assertIn("'self'", directives["style-src"])
+                self.assertIn("'self'", directives["img-src"])
+
+    def test_sibling_css_images_and_pages_load_through_the_key_from_the_page_origin(self):
+        # A same-origin sandbox makes the browser send Sec-Fetch-Site: same-origin for these.
+        for server, _ in self.servers:
+            for name, destination, content_type in self.SIBLINGS:
+                with self.subTest(server=type(server).__name__, name=name):
+                    head, _ = self.exchange(server, "GET", self.keyed(server, name), [
+                        ("Host", f"127.0.0.1:{server.port}"),
+                        ("Sec-Fetch-Site", "same-origin"),
+                        ("Sec-Fetch-Dest", destination),
+                    ])
+                    self.assertEqual(int(head.split()[1]), 200)
+                    self.assertIn(f"content-type: {content_type}".encode(), head.lower())
 
 
 class ArtifactSandboxResolvedFallbackTests(ArtifactSandboxTests):

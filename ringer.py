@@ -96,6 +96,16 @@ CSP_META_TAG = (
     '<meta http-equiv="Content-Security-Policy" '
     'content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:">'
 )
+# Worker HTML gets a sandbox with no scripts, forms, popups, plugins or top navigation.
+# allow-same-origin keeps the page on the server's origin, so its links and its sibling
+# CSS, images, fonts and media are same-origin requests that pass hud_request_refusal;
+# an opaque origin made every one of them cross-site. With no script on the page,
+# nothing can use that origin to reach a data route, and each such request still
+# needs the token header, which a page cannot add.
+WORKER_ARTIFACT_CSP = (
+    "sandbox allow-same-origin; default-src 'none'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; font-src 'self'; media-src 'self'"
+)
 DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "dashboard" / "dashboard.html"
 RINGSIDE_HTML_PATH = Path(__file__).resolve().parent / "dashboard" / "ringside.html"
 MINIMAL_DASHBOARD_HTML = """<!doctype html>
@@ -5696,7 +5706,7 @@ def serve_artifact_path(handler: BaseHTTPRequestHandler, artifact_root: Path, pa
     handler.send_response(status)
     handler.send_header("X-Content-Type-Options", "nosniff")
     if not generated:
-        handler.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
+        handler.send_header("Content-Security-Policy", WORKER_ARTIFACT_CSP)
     handler.send_header("Content-Type", content_type)
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("Content-Length", str(len(body)))
