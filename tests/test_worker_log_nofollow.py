@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import stat
 import subprocess
@@ -29,6 +30,9 @@ TASK_TIMEOUT_S = 5
 # The detached-grandchild run always lasts its timeout plus ringer's 5 s grace
 # for the output reader, so it uses the shortest timeout a task accepts.
 GRANDCHILD_TIMEOUT_S = 1
+# A worker that ignores SIGTERM lasts its timeout, ringer's 5 s wait before
+# SIGKILL, then the reader's 5 s grace for the pipe the grandchild holds.
+IGNORETERM_DRIVER_TIMEOUT_S = 20
 # Longer than the 5 s ringer spends draining a pipe the grandchild holds after
 # a log failure, so elapsed time still tells that stop apart from a timeout.
 GRANDCHILD_FAULT_TIMEOUT_S = 10
@@ -36,9 +40,14 @@ GRANDCHILD_FAULT_TIMEOUT_S = 10
 # interpreter exits, after asyncio's loop has closed; asyncio prints this block.
 ASYNCIO_EXIT_NOISE = "Exception ignored in: <function BaseSubprocessTransport.__del__"
 
-WORKER = '''import os, runpy, socket, subprocess, sys, time
+WORKER = '''import os, runpy, signal, socket, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ["LOG_TEST_ROOT"])
+kind = os.environ["LOG_TEST_KIND"]
+if kind == "ignoreterm":
+    # First, so the worker already ignores the SIGTERM ringer sends at timeout.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    (root / "worker.pid").write_text(str(os.getpid()))
 with (root / "worker-calls").open("a") as fh:
     fh.write("called\\n")
 with (root / "prompts").open("a") as fh:
@@ -51,12 +60,17 @@ except SystemExit as exc:
 if os.environ.get("LOG_TEST_GRANDCHILD"):
     # Like setsid or ssh -f: a new session, outside the worker's process
     # group, that keeps holding the worker's stdout after the worker exits.
-    holder = subprocess.Popen([sys.executable, str(root / "holder.py"), str(root)],
+    holder = subprocess.Popen([sys.executable, str(root / "holder.py"), str(root), "holder"],
                               start_new_session=True)
     (root / "holder.pid").write_text(str(holder.pid))
 if os.environ.get("LOG_TEST_REPORTED_MODEL"):
     print("reported model: " + os.environ["LOG_TEST_REPORTED_MODEL"], flush=True)
-kind = os.environ["LOG_TEST_KIND"]
+if kind == "ignoreterm":
+    # Only ringer's SIGKILL ends this worker, or the test's stop file if
+    # ringer never sends one.
+    sys.argv = [str(root / "holder.py"), str(root), "worker"]
+    runpy.run_path(sys.argv[0], run_name="__main__")
+    raise SystemExit(0)
 if kind in ("writefault", "flushfault", "floodfault"):
     print("trigger log write failure", flush=True)
     if kind == "floodfault":
@@ -87,27 +101,37 @@ print("worker output after planting")
 
 # Holds the inherited stdout until the test asks it to stop, then says it is
 # exiting, so a test never leaves it running. The deadline backs up a test
-# process killed before it could ask.
+# process killed before it could ask. A worker that ignores SIGTERM runs it too.
 HOLDER = '''import sys, time
 from pathlib import Path
-root = Path(sys.argv[1])
+root, name = Path(sys.argv[1]), sys.argv[2]
 end = time.monotonic() + 60
-while time.monotonic() < end and not (root / "stop-holder").exists():
+while time.monotonic() < end and not (root / "stop").exists():
     time.sleep(0.05)
-(root / "holder-exiting").touch()
+(root / f"{name}-exiting").touch()
 '''
 
 
-def stop_holder(root):
-    if not (root / "holder.pid").exists():
-        return
-    (root / "stop-holder").touch()
-    deadline = time.monotonic() + 5
-    while not (root / "holder-exiting").exists():
-        if time.monotonic() > deadline:
-            pid = (root / "holder.pid").read_text()
-            raise AssertionError(f"detached grandchild {pid} did not exit")
-        time.sleep(0.05)
+def process_exists(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def stop_helpers(root):
+    """Stop the detached grandchild, and a worker ringer failed to kill."""
+    (root / "stop").touch()
+    for name in ("holder", "worker"):
+        if not (root / f"{name}.pid").exists():
+            continue
+        pid = int((root / f"{name}.pid").read_text())
+        deadline = time.monotonic() + 5
+        while process_exists(pid) and not (root / f"{name}-exiting").exists():
+            if time.monotonic() > deadline:
+                raise AssertionError(f"{name} {pid} did not exit")
+            time.sleep(0.05)
 
 
 def run_driver(root):
@@ -209,10 +233,11 @@ def special_file_unsupported(kind):
 @unittest.skipIf(os.name == "nt", "POSIX worker-log fixtures: symlink, FIFO, Unix socket, fcntl")
 class WorkerLogNoFollowTests(unittest.TestCase):
     def run_case(self, kind, *, worktrees=False, grandchild=False, steering=False,
-                 reported_model=None, timeout_s=TASK_TIMEOUT_S, max_attempts=None):
+                 reported_model=None, timeout_s=TASK_TIMEOUT_S, max_attempts=None,
+                 driver_timeout_s=12):
         with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as cleanup:
             root = Path(temp)
-            cleanup.callback(stop_holder, root)
+            cleanup.callback(stop_helpers, root)
             sentinel = root / "sentinel"
             secret = b"OUTSIDE-SECRET-must-never-enter-a-log-or-prompt\n"
             sentinel.write_bytes(secret)
@@ -236,7 +261,7 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                 config += f'\n[steering]\ndir = {json.dumps(str(root / "steering"))}'
             (root / "config.toml").write_text(config)
             check = 'echo checked >> "$LOG_TEST_ROOT/checks"; '
-            check += 'test -s done.txt' if kind in ("regular", "writefault", "flushfault", "floodfault", "closefault") else 'echo "FAIL: planted log"; exit 1'
+            check += 'test -s done.txt' if kind in ("regular", "ignoreterm", "writefault", "flushfault", "floodfault", "closefault") else 'echo "FAIL: planted log"; exit 1'
             manifest = {
                 "run_name": "worker-log-test", "workdir": str(root / "work"),
                 "max_parallel": 1, "worktrees": worktrees,
@@ -268,7 +293,7 @@ class WorkerLogNoFollowTests(unittest.TestCase):
             if reported_model:
                 env["LOG_TEST_REPORTED_MODEL"] = reported_model
             run = subprocess.run([sys.executable, __file__, "--driver", str(root)],
-                                 env=env, capture_output=True, timeout=12)
+                                 env=env, capture_output=True, timeout=driver_timeout_s)
             self.assertEqual(run.returncode, 0, run.stderr.decode())
             result = json.loads((root / "result.json").read_text())
             state_path, = (root / "state/runs").glob("*.json")
@@ -299,16 +324,22 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                 return
             self.assertEqual((root / "checks").read_text(), "checked\n")
             log = Path(task["log_path"])
-            if kind == "regular" and grandchild:
-                # Python 3.12's Process.wait() also waits for the held pipe, so
-                # the worker counts as running until its timeout, as on base.
+            if grandchild:
+                # Python 3.12's Process.wait(), started before the worker exits,
+                # also waits for the held pipe, so a worker that exits on its own
+                # counts as running until its timeout, as on base. One that
+                # ignores SIGTERM must end by SIGKILL, before ringer returns.
+                exit_rc = -signal.SIGKILL if kind == "ignoreterm" else 0
                 self.assertEqual(result["rc"], 1)
                 self.assertEqual((task["verdict"], task["status"], task["attempts"], task["setup_error"]),
                                  ("TIMEOUT", "fail", 1, None))
                 self.assertTrue(log.read_bytes().endswith(
                     f"[ringer.py] worker timed out after {timeout_s}s\n"
-                    "[ringer.py] attempt 1 exited rc=0\n".encode()
+                    f"[ringer.py] attempt 1 exited rc={exit_rc}\n".encode()
                 ))
+                if kind == "ignoreterm":
+                    worker_pid = int((root / "worker.pid").read_text())
+                    self.assertFalse(process_exists(worker_pid), f"worker {worker_pid} outlived ringer")
                 self.assertEqual(result["contexts"], [])
             elif kind == "regular":
                 self.assertEqual(result["rc"], 0)
@@ -357,6 +388,10 @@ class WorkerLogNoFollowTests(unittest.TestCase):
 
     def test_detached_grandchild_holding_the_output_still_lets_the_task_time_out(self):
         self.run_case("regular", grandchild=True, timeout_s=GRANDCHILD_TIMEOUT_S, max_attempts=1)
+
+    def test_worker_that_ignores_sigterm_is_killed_at_timeout_while_a_detached_grandchild_holds_the_output(self):
+        self.run_case("ignoreterm", grandchild=True, timeout_s=GRANDCHILD_TIMEOUT_S, max_attempts=1,
+                      driver_timeout_s=IGNORETERM_DRIVER_TIMEOUT_S)
 
     def test_output_write_failure_stops_worker_while_a_detached_grandchild_holds_the_output(self):
         self.run_case("writefault", grandchild=True, timeout_s=GRANDCHILD_FAULT_TIMEOUT_S)
