@@ -5705,7 +5705,10 @@ def serve_artifact_path(handler: BaseHTTPRequestHandler, artifact_root: Path, pa
         generated = False
     handler.send_response(status)
     handler.send_header("X-Content-Type-Options", "nosniff")
-    # A /k/ URL carries the artifact key: never send it on to a site an artifact links to.
+    # A /k/ URL carries the artifact key. This header only sets the default referrer policy:
+    # a worker page can override it with its own <meta name="referrer">, so a click on an
+    # external link in that page can still send the /k/<key> URL. Never rely on the key
+    # staying out of a Referer.
     handler.send_header("Referrer-Policy", "no-referrer")
     if not generated:
         handler.send_header("Content-Security-Policy", WORKER_ARTIFACT_CSP)
@@ -5852,7 +5855,8 @@ def read_hud_token(port: int) -> str | None:
                 return None
             if listed is not None and not _same_file(listed, info):
                 return None
-            # Windows has no uid; its state dir sits in the user's profile.
+            # Windows has no uid to check. The file lives in the ringer home: ~/.ringer in
+            # the user's profile, unless $RINGER_HOME moves it somewhere other accounts can write.
             if hasattr(os, "getuid") and info.st_uid != os.getuid():
                 return None
             token = stream.read(256).strip()

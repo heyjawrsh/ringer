@@ -108,7 +108,8 @@ fn read_private_file(path: &Path) -> std::io::Result<String> {
 }
 
 /// Windows has no O_NOFOLLOW or uid: refuse a link or junction by its own metadata.
-/// The ringer home sits in the user's profile, which other accounts cannot write.
+/// The file lives in the ringer home: ~/.ringer in the user's profile, which other accounts
+/// cannot write, unless $RINGER_HOME moves it somewhere they can.
 #[cfg(not(unix))]
 fn read_private_file(path: &Path) -> std::io::Result<String> {
     if !fs::symlink_metadata(path)?.is_file() {

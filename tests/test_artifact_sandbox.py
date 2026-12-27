@@ -115,7 +115,9 @@ class ArtifactSandboxTests(unittest.TestCase):
                     self.assertEqual(status, 200)
                     self.assertEqual(body, self.ORIGINAL)
                     self.assertEqual(headers.get_all("X-Content-Type-Options"), ["nosniff"])
-                    # Generated and worker pages alike: the key in a /k/ URL never leaves as a Referer.
+                    # Generated and worker pages alike get no-referrer as the default. It is only the
+                    # default: a worker page's own meta referrer tag can override it, so a click on
+                    # an external link can still send the /k/<key> URL.
                     self.assertEqual(headers.get_all("Referrer-Policy"), ["no-referrer"])
                     self.assertEqual(headers.get_all("Content-Security-Policy"),
                                      None if relative in generated else [self.CSP])
