@@ -308,6 +308,44 @@ class CliSignInTests(unittest.TestCase):
             self.assertEqual(page.stat().st_mode & 0o777, 0o600)
 
 
+class DashboardReopenTests(unittest.TestCase):
+    def start_dashboard(self, config_path):
+        with tempfile.TemporaryDirectory() as temp:
+            isolate_home(self, Path(temp))
+            state = Path(temp) / "runs" / "run.json"
+            dashboard = ringer.Dashboard(state, preferred_port=0, force_browser=True,
+                                         open_viewer=False, config_path=config_path)
+
+            def transport(address, handler):
+                return mock.Mock(server_address=(address[0], 8787), RequestHandlerClass=handler)
+
+            output = io.StringIO()
+            with mock.patch.object(ringer, "ThreadingHTTPServer", side_effect=transport), \
+                    contextlib.redirect_stdout(output):
+                dashboard.start()
+            dashboard.stop()
+        return output.getvalue()
+
+    def test_a_browser_run_says_how_to_reopen_it_after_its_tab_closes(self):
+        for config_path, command in ((None, "./ringer.py hud"),
+                                     (Path("/tmp/my config.toml"), "./ringer.py --config '/tmp/my config.toml' hud")):
+            with self.subTest(config_path=config_path):
+                self.assertIn(f"Open this run in Ringside: {command}\n", self.start_dashboard(config_path))
+
+    def test_a_run_hands_its_config_to_the_dashboard(self):
+        from tests.test_model_log import ModelLogTests
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = ringer.dataclass_replace(ModelLogTests.config(None, root), path=root / "run.toml")
+            manifest = ringer.Manifest.from_obj({
+                "run_name": "reopen", "workdir": str(root / "work"), "tasks": [ModelLogTests.task_obj(None)],
+            })
+            runner = ringer.RingerRunner(manifest, config=config, identity="tester",
+                                         dashboard_enabled=True, force_browser=True)
+        self.assertEqual(runner.dashboard.config_path, root / "run.toml")
+
+
 class LaunchPageFolderTests(unittest.TestCase):
     """Where the CLI writes the one-time launch page the browser opens."""
 

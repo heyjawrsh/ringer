@@ -6215,8 +6215,10 @@ class Dashboard:
         hud_app_path: Path | None = None,
         force_browser: bool = False,
         open_viewer: bool = True,
+        config_path: Path | None = None,
     ) -> None:
         self.state_path = state_path
+        self.config_path = config_path
         self.preferred_port = preferred_port
         self.hud_app_path = hud_app_path
         self.force_browser = force_browser
@@ -6317,6 +6319,10 @@ class Dashboard:
         # user explicitly chose the per-run page with --browser.
         if self.force_browser:
             print(f"Dashboard: {terminal_link(url, self.access.mint_launch_code)}", flush=True)
+            # A closed tab cannot sign in again: the token lives only in this process.
+            # Ringside on the same state dir shows this run and can always sign in.
+            config_flag = f" --config {shlex.quote(str(self.config_path))}" if self.config_path is not None else ""
+            print(f"Closed the Dashboard tab? Open this run in Ringside: ./ringer.py{config_flag} hud", flush=True)
         return self.port
 
     def stop(self) -> None:
@@ -9288,6 +9294,7 @@ class RingerRunner:
                 preferred_port=config.dashboard_port_base,
                 hud_app_path=config.hud_app_path,
                 force_browser=force_browser,
+                config_path=config.path,
             )
             if dashboard_enabled
             else None
