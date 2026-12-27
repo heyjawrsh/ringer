@@ -10529,13 +10529,8 @@ def print_packet_report(packet: ContextPacket, workdir: Path) -> None:
 
 
 def codex_usage_from_log(path: Path) -> dict[str, int] | None:
-    try:
-        lines = path.read_text(
-            encoding="utf-8",
-            errors="replace",
-        ).splitlines()
-    except OSError:
-        return None
+    # The answer worker owns this log, so read all of it like any worker log.
+    lines = read_worker_log_tail(path, sys.maxsize).decode("utf-8", errors="replace").splitlines()
     totals = {
         "input_tokens": 0,
         "cached_input_tokens": 0,

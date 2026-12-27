@@ -268,6 +268,24 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                 ringer.append_worker_log(path, "must not write")
             self.assertEqual(ringer.read_worker_log_tail(path, 100), b"")
 
+    def test_ask_usage_reads_a_regular_answer_log_and_ignores_a_symlinked_one(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            event = json.dumps({"type": "turn.completed",
+                                "usage": {"input_tokens": 7, "output_tokens": 3}})
+            regular = root / "answer" / "worker.log"
+            regular.parent.mkdir()
+            regular.write_text(f"[ringer.py] attempt 1 started\n{event}\n")
+            usage = ringer.codex_usage_from_log(regular)
+            self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (7, 3))
+            outside = root / "outside.log"
+            outside.write_text(event + "\n")
+            planted = root / "planted" / "worker.log"
+            planted.parent.mkdir()
+            planted.symlink_to(outside)
+            self.assertIsNone(ringer.codex_usage_from_log(planted))
+            self.assertIsNone(ringer.codex_usage_from_log(root / "missing" / "worker.log"))
+
     def test_macos_socket_open_error_is_not_a_regular_file(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "worker.log"
