@@ -3,6 +3,7 @@
 
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,10 @@ class InMemoryServersCase(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        # Server start writes hud-token-<port> under the ringer home; keep it out of the real one.
+        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.root / "ringer-home")})
+        home.start()
+        self.addCleanup(home.stop)
         state = self.root / "runs" / "run.json"
         state.parent.mkdir()
         state.write_text(json.dumps({"run_name": "private-run", "tasks": []}))

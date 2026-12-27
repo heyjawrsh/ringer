@@ -36,6 +36,9 @@ class ArtifactSandboxTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
+        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.base / "ringer-home")})
+        home.start()
+        self.addCleanup(home.stop)
         state = self.base / "state"
         (state / "runs").mkdir(parents=True)
         (state / "runs" / "run-id.json").write_text("{}", encoding="utf-8")

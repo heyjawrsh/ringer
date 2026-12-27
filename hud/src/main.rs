@@ -52,10 +52,9 @@ fn hide_window<R: Runtime>(window: WebviewWindow<R>) -> Result<(), String> {
     window.hide().map_err(|err| err.to_string())
 }
 
-/// Local browser HUD address for the shared frontend's models and folder actions.
-#[tauri::command]
-fn hud_server_url() -> String {
-    let port = fs::read_to_string(config_path())
+/// The browser HUD's port from config.toml, the one `ringer.py hud` binds by default.
+fn hud_port() -> i64 {
+    fs::read_to_string(config_path())
         .ok()
         .and_then(|data| data.parse::<toml::Value>().ok())
         .and_then(|value| {
@@ -65,17 +64,62 @@ fn hud_server_url() -> String {
                 .and_then(|port| port.as_integer())
         })
         .filter(|port| (1..=65535).contains(port))
-        .unwrap_or(8700);
-    format!("http://127.0.0.1:{port}")
+        .unwrap_or(8700)
 }
 
-/// The running HUD's per-start token, which every HUD data request must carry.
+/// Local browser HUD address for the shared frontend's models and folder actions.
+#[tauri::command]
+fn hud_server_url() -> String {
+    format!("http://127.0.0.1:{}", hud_port())
+}
+
+/// The per-start token of the HUD bound to hud_port(), which every HUD data request must carry.
+/// Like ringer.py's hud_token_path, the file is keyed to the port this app calls, so a server
+/// squatting that port is never sent another HUD's token.
 #[tauri::command]
 fn hud_token() -> Result<String, String> {
-    let path = load_state_dir().join("hud-token");
-    fs::read_to_string(&path)
+    let path = ringer_home().join(format!("hud-token-{}", hud_port()));
+    read_private_file(&path)
         .map(|token| token.trim().to_string())
         .map_err(|err| format!("Ringside HUD token unavailable at {}: {err}", path.display()))
+}
+
+/// Read a regular file this account owns, never through a link, as ringer.py's read_hud_token does.
+#[cfg(unix)]
+fn read_private_file(path: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // O_NONBLOCK: opening a FIFO planted at the path must not hang the app.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let info = file.metadata()?;
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let own_uid = unsafe { libc::getuid() };
+    if !info.is_file() || info.uid() != own_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "not a regular file this account owns",
+        ));
+    }
+    let mut text = String::new();
+    file.take(256).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Windows has no O_NOFOLLOW or uid: refuse a link or junction by its own metadata.
+/// The ringer home sits in the user's profile, which other accounts cannot write.
+#[cfg(not(unix))]
+fn read_private_file(path: &Path) -> std::io::Result<String> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut text = String::new();
+    fs::File::open(path)?.take(256).read_to_string(&mut text)?;
+    Ok(text)
 }
 
 #[tauri::command]
@@ -527,6 +571,17 @@ fn load_state_dir() -> PathBuf {
         }
     }
     home_dir().join(names::STATE_DIR_NAME)
+}
+
+/// ringer.py's ringer_home(): $RINGER_HOME, else ~/.ringer, shared by every config.
+fn ringer_home() -> PathBuf {
+    let key = format!("{}_HOME", names::ENV_VAR_PREFIX);
+    match env::var_os(key) {
+        Some(value) if !value.to_string_lossy().trim().is_empty() => {
+            expand_path(&value.to_string_lossy())
+        }
+        _ => home_dir().join(names::STATE_DIR_NAME),
+    }
 }
 
 fn config_path() -> PathBuf {

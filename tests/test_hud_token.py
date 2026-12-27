@@ -21,6 +21,7 @@ from tests.test_hud_origin import InMemoryServersCase  # noqa: E402
 from tests.test_hud_single_tab import config as hud_config  # noqa: E402
 
 POSIX = hasattr(os, "getuid")
+PORT = 8799
 
 
 class TokenRouteTests(InMemoryServersCase):
@@ -142,34 +143,35 @@ class TokenFileTests(InMemoryServersCase):
     def setUp(self):
         super().setUp()
         self.hud = self.servers[0][0]
-        self.path = self.root / ringer.HUD_TOKEN_FILENAME
+        self.path = ringer.hud_token_path(self.hud.port)
 
     def test_start_writes_a_private_token_file_that_stop_removes(self):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(ringer.read_hud_token(self.root), self.hud.access.token)
+        self.assertEqual(ringer.read_hud_token(self.hud.port), self.hud.access.token)
         self.hud.stop()
         self.assertFalse(self.path.exists())
 
     def test_stop_keeps_the_file_for_self_update_and_never_removes_another_huds(self):
         self.hud.stop(keep_token=True)
-        self.assertEqual(ringer.read_hud_token(self.root), self.hud.access.token)
+        self.assertEqual(ringer.read_hud_token(self.hud.port), self.hud.access.token)
         reused = ringer.PersistentHudServer(self.root, preferred_port=0, open_viewer=False,
-                                            token=ringer.read_hud_token(self.root))
+                                            token=ringer.read_hud_token(self.hud.port))
         self.assertEqual(reused.access.artifact_key, self.hud.access.artifact_key)
         ringer.write_private_file(self.path, "another-hud")
         self.hud.stop()
-        self.assertEqual(ringer.read_hud_token(self.root), "another-hud")
+        self.assertEqual(ringer.read_hud_token(self.hud.port), "another-hud")
 
     def test_token_is_read_only_from_a_regular_file_this_account_owns(self):
+        port = self.hud.port
         with mock.patch.object(ringer.os, "getuid", return_value=os.getuid() + 1):
-            self.assertIsNone(ringer.read_hud_token(self.root))
+            self.assertIsNone(ringer.read_hud_token(port))
         target = self.root / "elsewhere"
         self.path.rename(target)
         self.path.symlink_to(target)
-        self.assertIsNone(ringer.read_hud_token(self.root))
+        self.assertIsNone(ringer.read_hud_token(port))
         self.path.unlink()
         self.path.mkdir()
-        self.assertIsNone(ringer.read_hud_token(self.root))
+        self.assertIsNone(ringer.read_hud_token(port))
 
 
 class TokenFileFallbackTests(unittest.TestCase):
@@ -182,11 +184,14 @@ class TokenFileFallbackTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.path = self.root / ringer.HUD_TOKEN_FILENAME
+        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.root)})
+        home.start()
+        self.addCleanup(home.stop)
+        self.path = ringer.hud_token_path(PORT)
         ringer.write_private_file(self.path, "the-token")
 
     def test_reads_the_token_from_a_regular_file(self):
-        self.assertEqual(ringer.read_hud_token(self.root), "the-token")
+        self.assertEqual(ringer.read_hud_token(PORT), "the-token")
 
     def test_refuses_a_file_swapped_in_between_the_check_and_the_open(self):
         real_open = os.open
@@ -201,9 +206,9 @@ class TokenFileFallbackTests(unittest.TestCase):
             return real_open(path, flags, *args, **kwargs)
 
         with mock.patch.object(ringer.os, "open", side_effect=open_swapping):
-            self.assertIsNone(ringer.read_hud_token(self.root))
+            self.assertIsNone(ringer.read_hud_token(PORT))
         self.assertEqual(fired, [True])
-        self.assertEqual(ringer.read_hud_token(self.root), "swapped-token")
+        self.assertEqual(ringer.read_hud_token(PORT), "swapped-token")
 
     def test_refuses_a_link_a_directory_and_a_fifo(self):
         target = self.root / "elsewhere"
@@ -213,15 +218,15 @@ class TokenFileFallbackTests(unittest.TestCase):
                 self.path.symlink_to(target)
             except OSError as error:  # Windows without Developer Mode or an admin shell
                 self.skipTest(f"this account cannot create symlinks: {error}")
-            self.assertIsNone(ringer.read_hud_token(self.root))
+            self.assertIsNone(ringer.read_hud_token(PORT))
             self.path.unlink()
         self.path.mkdir()
-        self.assertIsNone(ringer.read_hud_token(self.root))
+        self.assertIsNone(ringer.read_hud_token(PORT))
         self.path.rmdir()
         if hasattr(os, "mkfifo"):  # opening a FIFO with no writer would block the read
             os.mkfifo(self.path)
             result = []
-            reader = threading.Thread(target=lambda: result.append(ringer.read_hud_token(self.root)), daemon=True)
+            reader = threading.Thread(target=lambda: result.append(ringer.read_hud_token(PORT)), daemon=True)
             reader.start()
             reader.join(timeout=3)
             if reader.is_alive():
@@ -248,6 +253,9 @@ class CliSignInTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.state_dir = Path(temp.name)
+        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.state_dir / "ringer-home")})
+        home.start()
+        self.addCleanup(home.stop)
 
     def stub(self, routes):
         handler = type("Routes", (StubHandler,), {"routes": routes})
@@ -275,10 +283,10 @@ class CliSignInTests(unittest.TestCase):
 
     def test_cli_mints_a_launch_code_that_signs_in_once(self):
         server, port = self.start_hud()
-        code = ringer.mint_launch_code(self.state_dir, port)
+        code = ringer.mint_launch_code(port)
         self.assertTrue(server.access.redeem_launch_code(code))
         self.assertFalse(server.access.redeem_launch_code(code))
-        self.assertIsNone(ringer.mint_launch_code(self.state_dir / "other", port))
+        self.assertIsNone(ringer.mint_launch_code(self.stub({})))
 
     def test_terminal_link_carries_a_code_only_on_a_terminal(self):
         url = "http://127.0.0.1:8700"
@@ -290,16 +298,109 @@ class CliSignInTests(unittest.TestCase):
 
     def test_open_ringside_signs_in_through_a_private_page_or_falls_back_to_the_url(self):
         with mock.patch.object(ringer, "open_in_browser") as opener:
-            ringer.open_ringside(self.state_dir, 8799)
+            ringer.open_ringside(8799)
             opener.assert_called_once_with("http://127.0.0.1:8799")
             opener.reset_mock()
             with mock.patch.object(ringer, "mint_launch_code", return_value="abc"):
-                ringer.open_ringside(self.state_dir, 8799)
-        page = ringer.launch_page_path(self.state_dir, 8799)
+                ringer.open_ringside(8799)
+        page = ringer.launch_page_path(8799)
         opener.assert_called_once_with(str(page))
         self.assertIn('content="0;url=http://127.0.0.1:8799/#launch=abc"', page.read_text())
         if POSIX:
             self.assertEqual(page.stat().st_mode & 0o777, 0o600)
+
+
+class TerminalOutput(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class RecordingHandler(BaseHTTPRequestHandler):
+    """A server squatting a HUD port: it claims to be Ringside and records every token it is sent."""
+
+    seen: list = []
+
+    def answer(self):
+        self.seen.append((self.command, self.path, self.headers.get(ringer.RINGSIDE_TOKEN_HEADER)))
+        body = b'{"service": "ringside", "code": "squatter-code", "seconds_since_viewer": null}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = answer  # noqa: N815
+
+    def log_message(self, *_args):
+        return
+
+
+class PortKeyedTokenTests(unittest.TestCase):
+    """The token file belongs to the port its HUD bound, so any config finds it and no squatter gets it."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.root / "ringer-home")})
+        home.start()
+        self.addCleanup(home.stop)
+        opener = mock.patch.object(ringer, "open_in_browser")
+        self.opener = opener.start()
+        self.addCleanup(opener.stop)
+
+    def start_hud(self, state_dir):
+        server = ringer.PersistentHudServer(state_dir, preferred_port=0, open_viewer=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            port = server.start()
+        self.addCleanup(server.stop)
+        return server, port
+
+    def hud_command(self, config, port, *, open_viewer=False):
+        """`ringer.py hud` against a server already on port, from an interactive terminal."""
+        output = TerminalOutput()
+        with contextlib.redirect_stdout(output):
+            ringer.run_persistent_hud(config, port=port, open_viewer=open_viewer)
+        return output.getvalue()
+
+    def printed_code(self, output):
+        self.assertIn("#launch=", output)
+        return output.rsplit("#launch=", 1)[1].split()[0]
+
+    def test_a_hud_started_by_another_config_signs_in_from_the_default_config(self):
+        run_config = hud_config(self.root / "run-config")
+        default_config = hud_config(self.root / "default-config")
+        server, port = self.start_hud(run_config.state_dir)
+        output = self.hud_command(default_config, port, open_viewer=True)
+        self.assertTrue(server.access.redeem_launch_code(self.printed_code(output)))
+        opened = self.opener.call_args.args[0]
+        self.assertNotEqual(opened, f"http://127.0.0.1:{port}")
+
+    def test_two_huds_on_one_state_dir_keep_their_own_sign_in(self):
+        config = hud_config(self.root)
+        first, first_port = self.start_hud(config.state_dir)
+        second, second_port = self.start_hud(config.state_dir)
+        for server, port in ((first, first_port), (second, second_port)):
+            with self.subTest(port=port):
+                self.assertTrue(server.access.redeem_launch_code(self.printed_code(self.hud_command(config, port))))
+        second.stop()
+        self.assertTrue(first.access.redeem_launch_code(self.printed_code(self.hud_command(config, first_port))))
+
+    def test_a_server_squatting_the_configured_port_is_never_sent_a_token(self):
+        config = hud_config(self.root)
+        self.start_hud(config.state_dir)  # the real HUD, on another port, same state dir and ringer home
+        handler = type("Squatter", (RecordingHandler,), {"seen": []})
+        squatter = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=squatter.serve_forever, daemon=True).start()
+        self.addCleanup(squatter.server_close)
+        self.addCleanup(squatter.shutdown)
+        squat_port = squatter.server_address[1]
+        config = ringer.dataclass_replace(config, hud_port=squat_port)
+        output = self.hud_command(config, None, open_viewer=True)
+        self.assertNotIn("#launch=", output)
+        self.assertNotIn("squatter-code", str(self.opener.call_args_list))
+        paths = [path for _method, path, _token in handler.seen]
+        self.assertIn("/healthz", paths)  # the squatter was asked, so the check below is not vacuous
+        self.assertEqual([token for _method, _path, token in handler.seen if token], [])
 
 
 class SelfUpdateTokenTests(unittest.TestCase):
@@ -323,10 +424,9 @@ class SelfUpdateTokenTests(unittest.TestCase):
         self.assertEqual(calls[0][2][ringer.HUD_KEEP_TOKEN_ENV], "1")
 
     def test_hud_reuses_the_token_only_when_asked_and_does_not_pass_the_switch_on(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"RINGER_HOME": temp}):
             config = hud_config(Path(temp))
-            config.state_dir.mkdir()
-            ringer.write_private_file(config.state_dir / ringer.HUD_TOKEN_FILENAME, "kept")
+            ringer.write_private_file(ringer.hud_token_path(config.hud_port), "kept")
             for env, expected in (({ringer.HUD_KEEP_TOKEN_ENV: "1"}, "kept"), ({}, None)):
                 with self.subTest(env=env), mock.patch.dict(os.environ, env), \
                         mock.patch.object(ringer, "hud_is_alive", return_value=False), \

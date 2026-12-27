@@ -42,7 +42,10 @@ def config(root: Path) -> AppConfig:
 class HudSingleTabTests(unittest.TestCase):
     def setUp(self) -> None:
         # These tests fake the spawn, so they lift the switch the test runner sets.
-        lifted = mock.patch.dict(os.environ, {"RINGER_NO_HUD": ""})
+        # The token lookups read hud-token-<port> under a throwaway ringer home, never the real one.
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        lifted = mock.patch.dict(os.environ, {"RINGER_NO_HUD": "", "RINGER_HOME": home.name})
         lifted.start()
         self.addCleanup(lifted.stop)
 

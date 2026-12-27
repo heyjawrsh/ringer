@@ -5807,14 +5807,24 @@ def write_private_file(path: Path, text: str) -> None:
     os.replace(temp, path)
 
 
-def read_hud_token(state_dir: Path) -> str | None:
-    """The running HUD's token, read only from a regular file this account owns, never through a link.
+def hud_token_path(port: int) -> Path:
+    """Where the HUD bound to port keeps its token: beside active-runs.json, which every config shares.
+
+    Keyed to the port, not the state dir. A client reads the file for the exact port it is
+    about to call, so it finds the running HUD's token whatever config started that HUD, and
+    a server squatting a port no HUD of ours bound is never sent a token.
+    """
+    return ringer_home() / f"{HUD_TOKEN_FILENAME}-{port}"
+
+
+def read_hud_token(port: int) -> str | None:
+    """The token of the HUD on port, read only from a regular file this account owns, never through a link.
 
     The file is written 0600, but its mode is not checked here: a WSL /mnt/c
     drive reports every file as 0777, and refusing a file other accounts can
     already read would only break sign-in, not protect the token.
     """
-    path = state_dir / HUD_TOKEN_FILENAME
+    path = hud_token_path(port)
     listed = None
     try:
         if NOFOLLOW_OPENS:
@@ -6145,13 +6155,14 @@ class PersistentHudServer:
                 "that port is already in use. Use --port to choose another port."
             ) from exc
         self.port = int(self.httpd.server_address[1])
-        # Written only after the bind, so a busy port never replaces another HUD's token.
+        # Written only after the bind: only the HUD holding this port may name its token.
+        token_path = hud_token_path(self.port)
         try:
-            state_dir.mkdir(parents=True, exist_ok=True)
-            write_private_file(state_dir / HUD_TOKEN_FILENAME, self.access.token)
+            token_path.parent.mkdir(parents=True, exist_ok=True)
+            write_private_file(token_path, self.access.token)
         except OSError as exc:
             print(
-                f"Ringside could not write {state_dir / HUD_TOKEN_FILENAME} ({exc}); "
+                f"Ringside could not write {token_path} ({exc}); "
                 "`ringer.py hud` cannot open signed-in tabs until it can.",
                 file=sys.stderr,
                 flush=True,
@@ -6160,7 +6171,7 @@ class PersistentHudServer:
         self.thread.start()
         url = f"http://127.0.0.1:{self.port}"
         if self.open_viewer:
-            open_launch_page(state_dir, self.port, launch_link(url, self.access.mint_launch_code()))
+            open_launch_page(self.port, launch_link(url, self.access.mint_launch_code()))
         print(f"Ringside: {terminal_link(url, self.access.mint_launch_code)}", flush=True)
         return self.port
 
@@ -6176,12 +6187,12 @@ class PersistentHudServer:
             self.thread.join(timeout=2)
         if self.port is None:
             return
-        # Another HUD may have started on this state dir since; its file is not ours to remove.
-        if not keep_token and read_hud_token(self.state_dir) == self.access.token:
+        # Another HUD may have bound this port since; its file is not ours to remove.
+        if not keep_token and read_hud_token(self.port) == self.access.token:
             with contextlib.suppress(OSError):
-                (self.state_dir / HUD_TOKEN_FILENAME).unlink()
+                hud_token_path(self.port).unlink()
         with contextlib.suppress(OSError):
-            launch_page_path(self.state_dir, self.port).unlink()
+            launch_page_path(self.port).unlink()
 
 
 class Dashboard:
@@ -6288,7 +6299,7 @@ class Dashboard:
         # run path) is what the human watches. Only --browser opens this
         # per-run page directly; the parked Tauri app is never auto-launched.
         if self.open_viewer and self.force_browser:
-            open_launch_page(state_path.parent.parent, self.port, launch_link(url, self.access.mint_launch_code()))
+            open_launch_page(self.port, launch_link(url, self.access.mint_launch_code()))
         # The persistent hud (:8700) is the one watch surface; this per-run
         # server is an internal state/log feed. Only advertise it when the
         # user explicitly chose the per-run page with --browser.
@@ -6304,7 +6315,7 @@ class Dashboard:
             self.thread.join(timeout=2)
         if self.port is not None:
             with contextlib.suppress(OSError):
-                launch_page_path(self.state_path.parent.parent, self.port).unlink()
+                launch_page_path(self.port).unlink()
 
 
 class EvalLogger:
@@ -11160,19 +11171,19 @@ def hud_is_alive(port: int) -> bool:
         return False
 
 
-def hud_api_request(state_dir: Path, port: int, path: str, *, method: str = "GET") -> urllib.request.Request:
-    """A request to the local HUD, signed with its token when the token file is readable."""
-    token = read_hud_token(state_dir)
+def hud_api_request(port: int, path: str, *, method: str = "GET") -> urllib.request.Request:
+    """A request to the local HUD on port, signed with that port's token when its file is readable."""
+    token = read_hud_token(port)
     headers = {RINGSIDE_TOKEN_HEADER: token} if token else {}
     return urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers, method=method)
 
 
-def mint_launch_code(state_dir: Path, port: int) -> str | None:
-    """A one-time sign-in code from the running HUD; None when it cannot give one (an older HUD, no token file)."""
-    if read_hud_token(state_dir) is None:
+def mint_launch_code(port: int) -> str | None:
+    """A one-time sign-in code from the HUD on port; None when it cannot give one (an older HUD, no token file)."""
+    if read_hud_token(port) is None:
         return None  # No request: the HUD refuses it without the token.
     try:
-        request = hud_api_request(state_dir, port, "/api/launch", method="POST")
+        request = hud_api_request(port, "/api/launch", method="POST")
         with urllib.request.urlopen(request, timeout=1) as response:
             code = json.load(response).get("code")
     except Exception:
@@ -11184,13 +11195,14 @@ def launch_link(url: str, code: str) -> str:
     return f"{url}/#launch={code}"
 
 
-def launch_page_path(state_dir: Path, port: int) -> Path:
-    return state_dir / f"ringside-open-{port}.html"
+def launch_page_path(port: int) -> Path:
+    """The launch page for the server on port, beside its token file."""
+    return ringer_home() / f"ringside-open-{port}.html"
 
 
-def open_launch_page(state_dir: Path, port: int, link: str) -> None:
+def open_launch_page(port: int, link: str) -> None:
     """Open a one-time link through a private file, so the code never shows in a process list."""
-    page = launch_page_path(state_dir, port)
+    page = launch_page_path(port)
     href = html_escape(link, quote=True)
     script_link = json.dumps(link).replace("<", "\\u003c")
     text = (
@@ -11200,6 +11212,7 @@ def open_launch_page(state_dir: Path, port: int, link: str) -> None:
         f'<p><a href="{href}">Open Ringside</a></p>\n'
     )
     try:
+        page.parent.mkdir(parents=True, exist_ok=True)
         write_private_file(page, text)
     except OSError as exc:
         print(f"Ringside could not write {page} ({exc}); open the printed link instead.", file=sys.stderr, flush=True)
@@ -11220,14 +11233,14 @@ def terminal_link(url: str, mint: Callable[[], str | None]) -> str:
     return launch_link(url, code) if code else url
 
 
-def open_ringside(state_dir: Path, port: int) -> None:
+def open_ringside(port: int) -> None:
     """Open a signed-in tab, or the plain URL when the HUD cannot sign one in (an older HUD)."""
     url = f"http://127.0.0.1:{port}"
-    code = mint_launch_code(state_dir, port)
+    code = mint_launch_code(port)
     if code is None:
         open_in_browser(url)
     else:
-        open_launch_page(state_dir, port, launch_link(url, code))
+        open_launch_page(port, launch_link(url, code))
 
 
 def open_in_browser(url: str) -> None:
@@ -11342,9 +11355,9 @@ def start_hud_update_maintenance(
         return None
 
 
-def hud_viewer_seconds_since_ping(state_dir: Path, port: int) -> float | None:
+def hud_viewer_seconds_since_ping(port: int) -> float | None:
     """Read the viewer heartbeat, allowing older HUDs to fail the lookup."""
-    request = hud_api_request(state_dir, port, "/api/viewer-status")
+    request = hud_api_request(port, "/api/viewer-status")
     with urllib.request.urlopen(request, timeout=1) as response:
         value = json.load(response).get("seconds_since_viewer")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -11352,10 +11365,10 @@ def hud_viewer_seconds_since_ping(state_dir: Path, port: int) -> float | None:
     return None
 
 
-def hud_has_recent_viewer(state_dir: Path, port: int) -> bool:
+def hud_has_recent_viewer(port: int) -> bool:
     """A missing or failed heartbeat lookup should still allow a browser open."""
     try:
-        seconds = hud_viewer_seconds_since_ping(state_dir, port)
+        seconds = hud_viewer_seconds_since_ping(port)
         return seconds is not None and 0 <= seconds < 15
     except Exception:
         return False
@@ -11393,9 +11406,9 @@ def ensure_hud_running(config: AppConfig, *, open_browser: bool) -> None:
                 break
             time.sleep(0.15)
     if open_browser and not already_alive and hud_is_alive(port):
-        if not (config.reuse_open_tab and hud_has_recent_viewer(config.state_dir, port)):
-            open_ringside(config.state_dir, port)
-    print(f"Ringside: {terminal_link(url, lambda: mint_launch_code(config.state_dir, port))}", flush=True)
+        if not (config.reuse_open_tab and hud_has_recent_viewer(port)):
+            open_ringside(port)
+    print(f"Ringside: {terminal_link(url, lambda: mint_launch_code(port))}", flush=True)
 
 
 def run_persistent_hud(
@@ -11406,21 +11419,21 @@ def run_persistent_hud(
     keep_token = os.environ.pop(HUD_KEEP_TOKEN_ENV, None) == "1"
     if hud_is_alive(chosen_port):
         url = f"http://127.0.0.1:{chosen_port}"
-        if open_viewer and not force_open and config.reuse_open_tab and hud_has_recent_viewer(config.state_dir, chosen_port):
+        if open_viewer and not force_open and config.reuse_open_tab and hud_has_recent_viewer(chosen_port):
             print(
                 f"Ringside is already open in a browser tab: {url} "
                 "(not opening another; use --force-open to open one anyway)"
             )
             return 0
-        print(f"Ringside is already running: {terminal_link(url, lambda: mint_launch_code(config.state_dir, chosen_port))}")
+        print(f"Ringside is already running: {terminal_link(url, lambda: mint_launch_code(chosen_port))}")
         if open_viewer:
-            open_ringside(config.state_dir, chosen_port)
+            open_ringside(chosen_port)
         return 0
     server = PersistentHudServer(
         config.state_dir,
         preferred_port=chosen_port,
         open_viewer=open_viewer,
-        token=read_hud_token(config.state_dir) if keep_token else None,
+        token=read_hud_token(chosen_port) if keep_token else None,
     )
     server.model_log_path = config.eval.jsonl_path
     server.default_model_log_path = config.eval.jsonl_path

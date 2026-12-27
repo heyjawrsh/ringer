@@ -1,7 +1,7 @@
 /* Ringside sign-in, shared by the HUD page, a run's Dashboard and the native app.
    Each server start makes a token that every data request carries in a header.
    A browser tab gets it once, by trading the one-time #launch code the CLI
-   opens; the native app reads it from the state dir through hud_token. */
+   opens; the native app reads it from ~/.ringer/hud-token-<port> through hud_token. */
 (() => {
   "use strict";
   const HEADER = "X-Ringside-Token";
