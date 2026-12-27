@@ -328,7 +328,7 @@ class DashboardReopenTests(unittest.TestCase):
 
     def test_a_browser_run_says_how_to_reopen_it_after_its_tab_closes(self):
         for config_path, command in ((None, "./ringer.py hud"),
-                                     (Path("/tmp/my config.toml"), "./ringer.py --config '/tmp/my config.toml' hud")):
+                                     (Path("my config.toml"), "./ringer.py --config 'my config.toml' hud")):
             with self.subTest(config_path=config_path):
                 self.assertIn(f"Open this run in Ringside: {command}\n", self.start_dashboard(config_path))
 
