@@ -511,7 +511,10 @@ class SelfUpdateTokenTests(unittest.TestCase):
     def test_hud_reuses_the_token_only_when_asked_and_does_not_pass_the_switch_on(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"RINGER_HOME": temp}):
             config = hud_config(Path(temp))
-            ringer.write_private_file(ringer.hud_token_path(config.hud_port), "kept")
+            # Started with --port on another port than the config's: reuse that port's token, not the config port's.
+            port = config.hud_port + 1
+            ringer.write_private_file(ringer.hud_token_path(port), "kept")
+            ringer.write_private_file(ringer.hud_token_path(config.hud_port), "config-port-hud")
             for env, expected in (({ringer.HUD_KEEP_TOKEN_ENV: "1"}, "kept"), ({}, None)):
                 with self.subTest(env=env), mock.patch.dict(os.environ, env), \
                         mock.patch.object(ringer, "hud_is_alive", return_value=False), \
@@ -519,9 +522,10 @@ class SelfUpdateTokenTests(unittest.TestCase):
                         mock.patch.object(ringer, "start_hud_update_maintenance"), \
                         mock.patch.object(ringer.time, "sleep", side_effect=KeyboardInterrupt), \
                         contextlib.redirect_stdout(io.StringIO()):
-                    ringer.run_persistent_hud(config, port=None, open_viewer=False)
+                    ringer.run_persistent_hud(config, port=port, open_viewer=False)
                     self.assertNotIn(ringer.HUD_KEEP_TOKEN_ENV, os.environ)
                 self.assertEqual(server_class.call_args.kwargs["token"], expected)
+                self.assertEqual(server_class.call_args.kwargs["preferred_port"], port)
 
 
 if __name__ == "__main__":
