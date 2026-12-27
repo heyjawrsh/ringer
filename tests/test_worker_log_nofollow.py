@@ -181,6 +181,31 @@ def run_driver(root):
     }))
 
 
+def special_file_unsupported(kind):
+    """Say why the fixtures' temp filesystem cannot hold a FIFO or Unix socket.
+
+    WSL's drvfs (/mnt/c) refuses both with EOPNOTSUPP, and some sandboxes deny
+    Unix sockets. Any other error is a real failure and is raised.
+    """
+    with tempfile.TemporaryDirectory() as temp:
+        probe = Path(temp) / "probe"
+        try:
+            if kind == "fifo":
+                os.mkfifo(probe)
+            else:
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.bind(str(probe))
+        except PermissionError:
+            if kind == "socket":
+                return "sandbox denies Unix socket fixtures"
+            raise
+        except OSError as exc:
+            if exc.errno in {errno.EOPNOTSUPP, errno.ENOTSUP}:
+                return f"the filesystem under {temp} cannot create a {kind}: {exc.strerror}"
+            raise
+    return None
+
+
 @unittest.skipIf(os.name == "nt", "POSIX worker-log fixtures: symlink, FIFO, Unix socket, fcntl")
 class WorkerLogNoFollowTests(unittest.TestCase):
     def run_case(self, kind, *, worktrees=False, grandchild=False, steering=False,
@@ -316,12 +341,10 @@ class WorkerLogNoFollowTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 if kind == "readonly" and os.geteuid() == 0:
                     self.skipTest("root ignores file modes, so a read-only log stays writable")
-                if kind == "socket":
-                    with tempfile.TemporaryDirectory() as temp, socket.socket(socket.AF_UNIX) as sock:
-                        try:
-                            sock.bind(str(Path(temp) / "probe"))
-                        except PermissionError:
-                            self.skipTest("sandbox denies Unix socket fixtures")
+                if kind in ("fifo", "socket"):
+                    reason = special_file_unsupported(kind)
+                    if reason:
+                        self.skipTest(reason)
                 self.run_case(kind)
 
     def test_output_write_failure_stops_worker_before_verification(self):
