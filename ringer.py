@@ -9301,11 +9301,9 @@ class RingerRunner:
                 except asyncio.TimeoutError:
                     timed_out = True
                     terminate_process_group(proc)
-                    try:
-                        await asyncio.wait_for(asyncio.shield(waiter), timeout=5)
-                    except asyncio.TimeoutError:
+                    if not await wait_for_process_exit(proc, timeout=5):
                         kill_process_group(proc)
-                        await waiter
+                        await wait_for_process_exit(proc)
                 try:
                     await asyncio.wait_for(reader, timeout=5)
                 except asyncio.TimeoutError:
@@ -9314,9 +9312,12 @@ class RingerRunner:
                         await reader
             except OSError as exc:
                 kill_process_group(proc)
-                # Drain the killed worker's pipe so a paused stdout transport
-                # cannot keep Process.wait() pending after a logging failure.
-                await proc.communicate()
+                await wait_for_process_exit(proc)
+                # Empty the dead worker's pipe so its transport sees EOF and
+                # closes. A detached grandchild can hold the pipe open, so stop
+                # after the same grace the reader gets.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(discard_output(proc), timeout=5)
                 raise WorkerLogRefused("unwritable") from exc
             finally:
                 for pending in (reader, waiter):
@@ -10276,6 +10277,33 @@ def kill_process_group(proc: asyncio.subprocess.Process) -> None:
             proc.kill()
         except ProcessLookupError:
             pass
+
+
+PROCESS_EXIT_POLL_S = 0.05
+
+
+async def wait_for_process_exit(proc: asyncio.subprocess.Process, timeout: float | None = None) -> bool:
+    """Wait until proc itself has exited; False if timeout passes first.
+
+    On Python 3.12, Process.wait() also waits for every pipe to close, so it
+    never returns while a detached grandchild (setsid, ssh -f) still holds the
+    worker's stdout. returncode is set as soon as the worker is reaped, and
+    asyncio offers no event for that, so poll it.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while proc.returncode is None:
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(PROCESS_EXIT_POLL_S)
+    return True
+
+
+async def discard_output(proc: asyncio.subprocess.Process) -> None:
+    """Read proc's stdout to EOF in chunks, keeping none of it in memory."""
+    if proc.stdout is None:
+        return
+    while await proc.stdout.read(65536):
+        pass
 
 
 def shell_command_for_display(parts: Iterable[str]) -> str:

@@ -1,6 +1,8 @@
 """Exercise worker-log refusal through the real runner and offline mock engine."""
 
+import contextlib
 import errno
+import itertools
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -21,7 +24,15 @@ sys.path.insert(0, str(ROOT))
 import ringer
 
 
-WORKER = '''import os, runpy, socket, sys, time
+TASK_TIMEOUT_S = 5
+# The detached-grandchild run always lasts its timeout plus ringer's 5 s grace
+# for the output reader, so it uses the shortest timeout a task accepts.
+GRANDCHILD_TIMEOUT_S = 1
+# As on base, a pipe a detached grandchild still holds is only closed when the
+# interpreter exits, after asyncio's loop has closed; asyncio prints this block.
+ASYNCIO_EXIT_NOISE = "Exception ignored in: <function BaseSubprocessTransport.__del__"
+
+WORKER = '''import os, runpy, socket, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ["LOG_TEST_ROOT"])
 with (root / "worker-calls").open("a") as fh:
@@ -33,6 +44,12 @@ try:
 except SystemExit as exc:
     if exc.code:
         raise
+if os.environ.get("LOG_TEST_GRANDCHILD"):
+    # Like setsid or ssh -f: a new session, outside the worker's process
+    # group, that keeps holding the worker's stdout after the worker exits.
+    holder = subprocess.Popen([sys.executable, str(root / "holder.py"), str(root)],
+                              start_new_session=True)
+    (root / "holder.pid").write_text(str(holder.pid))
 kind = os.environ["LOG_TEST_KIND"]
 if kind in ("writefault", "flushfault"):
     print("trigger log write failure", flush=True)
@@ -58,6 +75,30 @@ elif kind == "readonly":
     log.chmod(0o444)
 print("worker output after planting")
 '''
+
+# Holds the inherited stdout until the test asks it to stop, then says it is
+# exiting, so a test never leaves it running. The deadline backs up a test
+# process killed before it could ask.
+HOLDER = '''import sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+end = time.monotonic() + 60
+while time.monotonic() < end and not (root / "stop-holder").exists():
+    time.sleep(0.05)
+(root / "holder-exiting").touch()
+'''
+
+
+def stop_holder(root):
+    if not (root / "holder.pid").exists():
+        return
+    (root / "stop-holder").touch()
+    deadline = time.monotonic() + 5
+    while not (root / "holder-exiting").exists():
+        if time.monotonic() > deadline:
+            pid = (root / "holder.pid").read_text()
+            raise AssertionError(f"detached grandchild {pid} did not exit")
+        time.sleep(0.05)
 
 
 def run_driver(root):
@@ -128,14 +169,17 @@ def run_driver(root):
 
 @unittest.skipIf(os.name == "nt", "POSIX worker-log fixtures: symlink, FIFO, Unix socket, fcntl")
 class WorkerLogNoFollowTests(unittest.TestCase):
-    def run_case(self, kind, *, worktrees=False):
-        with tempfile.TemporaryDirectory() as temp:
+    def run_case(self, kind, *, worktrees=False, grandchild=False,
+                 timeout_s=TASK_TIMEOUT_S, max_attempts=None):
+        with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as cleanup:
             root = Path(temp)
+            cleanup.callback(stop_holder, root)
             sentinel = root / "sentinel"
             secret = b"OUTSIDE-SECRET-must-never-enter-a-log-or-prompt\n"
             sentinel.write_bytes(secret)
             before = sentinel.stat()
             (root / "worker.py").write_text(WORKER)
+            (root / "holder.py").write_text(HOLDER)
             config = '\n'.join([
                 f'state_dir = {json.dumps(str(root / "state"))}',
                 '[eval]', 'backend = "jsonl"',
@@ -151,10 +195,12 @@ class WorkerLogNoFollowTests(unittest.TestCase):
             manifest = {
                 "run_name": "worker-log-test", "workdir": str(root / "work"),
                 "max_parallel": 1, "worktrees": worktrees,
-                "tasks": [{"key": "task", "engine": "mock", "timeout_s": 5,
+                "tasks": [{"key": "task", "engine": "mock", "timeout_s": timeout_s,
                            "spec": "Use the mock worker.\nMOCK_FILE: done.txt\nfinished\nMOCK_END",
                            "check": check, "expect_files": ["done.txt"]}],
             }
+            if max_attempts is not None:
+                manifest["tasks"][0]["max_attempts"] = max_attempts
             if worktrees:
                 repo = root / "repo"
                 repo.mkdir()
@@ -172,6 +218,8 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                        RINGER_HOME=str(root / "rhome"), XDG_CONFIG_HOME=str(root / "xdg"),
                        LOG_TEST_ROOT=str(root), LOG_TEST_KIND=kind,
                        LOG_TEST_MOCK=str(ROOT / "engines/mock_worker.py"), PYTHONDONTWRITEBYTECODE="1")
+            if grandchild:
+                env["LOG_TEST_GRANDCHILD"] = "1"
             run = subprocess.run([sys.executable, __file__, "--driver", str(root)],
                                  env=env, capture_output=True, timeout=12)
             self.assertEqual(run.returncode, 0, run.stderr.decode())
@@ -193,13 +241,27 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                 self.assertEqual(result["contexts"], [])
                 self.assertEqual((task["verdict"], task["status"], task["attempts"], task["setup_error"]),
                                  ("ERROR", "fail", 1, "worker log refused (unwritable)"))
-                self.assertEqual(run.stderr.decode().splitlines(),
-                                 ["[ringer.py] worker log refused (unwritable): task"])
+                stderr = run.stderr.decode().splitlines()
+                if grandchild:
+                    stderr = list(itertools.takewhile(
+                        lambda line: not line.startswith(ASYNCIO_EXIT_NOISE), stderr))
+                self.assertEqual(stderr, ["[ringer.py] worker log refused (unwritable): task"])
                 self.assertEqual(task["deliverables"], [])
                 return
             self.assertEqual((root / "checks").read_text(), "checked\n")
             log = Path(task["log_path"])
-            if kind == "regular":
+            if kind == "regular" and grandchild:
+                # Python 3.12's Process.wait() also waits for the held pipe, so
+                # the worker counts as running until its timeout, as on base.
+                self.assertEqual(result["rc"], 1)
+                self.assertEqual((task["verdict"], task["status"], task["attempts"], task["setup_error"]),
+                                 ("TIMEOUT", "fail", 1, None))
+                self.assertTrue(log.read_bytes().endswith(
+                    f"[ringer.py] worker timed out after {timeout_s}s\n"
+                    "[ringer.py] attempt 1 exited rc=0\n".encode()
+                ))
+                self.assertEqual(result["contexts"], [])
+            elif kind == "regular":
                 self.assertEqual(result["rc"], 0)
                 self.assertEqual((task["verdict"], task["status"], task["attempts"], task["setup_error"]),
                                  ("PASS", "pass", 1, None))
@@ -236,6 +298,12 @@ class WorkerLogNoFollowTests(unittest.TestCase):
 
     def test_output_write_failure_stops_worker_before_verification(self):
         self.run_case("writefault")
+
+    def test_detached_grandchild_holding_the_output_still_lets_the_task_time_out(self):
+        self.run_case("regular", grandchild=True, timeout_s=GRANDCHILD_TIMEOUT_S, max_attempts=1)
+
+    def test_output_write_failure_stops_worker_while_a_detached_grandchild_holds_the_output(self):
+        self.run_case("writefault", grandchild=True)
 
     def test_output_flush_failure_stops_worker_before_verification(self):
         self.run_case("flushfault")
