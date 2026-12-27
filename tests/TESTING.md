@@ -77,7 +77,7 @@ that action. The selected-folder route is covered with a mocked OS opener.
 
 Native build: `PATH="$HOME/.cargo/bin:$PATH" cargo tauri build --bundles app`
 from `hud/`. The sync script must byte-copy `dashboard/ringside.html`,
-`ringside.css`, `ringside.js`, assets, and `hud/frontend/hud.js` into `hud/dist/`.
+`ringside.css`, `ringside.js`, `ringside-session.js`, assets, and `hud/frontend/hud.js` into `hud/dist/`.
 Compare the release binary to the bundle executable. The shared frontend's native
 transport/compact behavior has Node coverage; the native app was built, not
 interactively launched (the browser is Ringer's primary operator interface).

@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Per-start token auth on both local servers, and how the CLI signs a browser in."""
+
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import ringer  # noqa: E402
+from tests.test_hud_origin import InMemoryServersCase  # noqa: E402
+from tests.test_hud_single_tab import config as hud_config  # noqa: E402
+
+POSIX = hasattr(os, "getuid")
+
+
+class TokenRouteTests(InMemoryServersCase):
+    def host(self, server):
+        return ("Host", f"127.0.0.1:{server.port}")
+
+    def session(self, server, code):
+        body = json.dumps({"code": code}).encode()
+        return self.request(server, "POST", "/api/session", [self.host(server)], body)
+
+    def test_data_routes_refuse_a_missing_or_wrong_token(self):
+        for server, data in self.servers:
+            paths = [data, "/artifacts/page.html", "/logs/run/task"]
+            if isinstance(server, ringer.PersistentHudServer):
+                paths += ["/api/library", "/api/models", "/api/viewer-ping", "/api/viewer-status"]
+            for path in paths:
+                for extra in ([], [(ringer.RINGSIDE_TOKEN_HEADER, "wrong")]):
+                    with self.subTest(server=type(server).__name__, path=path, extra=extra):
+                        status, body = self.request(server, "GET", path, [self.host(server)] + extra)
+                        self.assertEqual(status, 401)
+                        self.assertEqual(body, ringer.RINGSIDE_SIGNED_OUT.encode())
+        hud = self.servers[0][0]
+        for path in ("/api/launch", "/api/open-folder?run=run"):
+            with self.subTest(path=path):
+                headers = [self.host(hud), ("Origin", f"http://127.0.0.1:{hud.port}")]
+                self.assertEqual(self.request(hud, "POST", path, headers)[0], 401)
+
+    def test_page_assets_and_health_check_need_no_token(self):
+        for server, _ in self.servers:
+            for path in ("/", "/ringside-session.js"):
+                with self.subTest(server=type(server).__name__, path=path):
+                    self.assertEqual(self.request(server, "GET", path, [self.host(server)])[0], 200)
+        hud = self.servers[0][0]
+        status, body = self.request(hud, "GET", "/healthz", [self.host(hud)])
+        self.assertEqual((status, json.loads(body)), (200, {"service": "ringside"}))
+
+    def test_a_valid_token_does_not_bypass_the_host_check(self):
+        for server, data in self.servers:
+            headers = [("Host", f"evil.example:{server.port}"), self.token(server)]
+            self.assert_refused(server, "GET", data, headers)
+
+    def test_launch_code_signs_in_exactly_once(self):
+        hud = self.servers[0][0]
+        status, body = self.request(hud, "POST", "/api/launch", [self.host(hud), self.token(hud)])
+        self.assertEqual(status, 200)
+        code = json.loads(body)["code"]
+        dashboard = self.servers[1][0]
+        for server, launch in ((hud, code), (dashboard, dashboard.access.mint_launch_code())):
+            with self.subTest(server=type(server).__name__):
+                status, body = self.session(server, launch)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body), {
+                    "token": server.access.token, "artifact_key": server.access.artifact_key})
+                self.assertEqual(self.session(server, launch)[0], 403)
+
+    def test_launch_code_expires(self):
+        hud = self.servers[0][0]
+        with mock.patch.object(ringer.time, "monotonic", return_value=1000.0):
+            code = hud.access.mint_launch_code()
+        with mock.patch.object(ringer.time, "monotonic", return_value=1000.0 + ringer.LAUNCH_CODE_SECONDS):
+            self.assertEqual(self.session(hud, code)[0], 403)
+
+    def test_session_refuses_malformed_bodies(self):
+        hud = self.servers[0][0]
+        for body, status in ((b"", 400), (b"x" * (ringer.SESSION_BODY_LIMIT + 1), 400),
+                             (b"not json", 403), (b"[1]", 403), (b'{"code": 7}', 403)):
+            with self.subTest(body=body[:20]):
+                self.assertEqual(self.request(hud, "POST", "/api/session", [self.host(hud)], body)[0], status)
+
+    def test_keyed_path_serves_only_artifacts_with_the_right_key(self):
+        for server, data in self.servers:
+            key = server.access.artifact_key
+            with self.subTest(server=type(server).__name__):
+                status, body = self.request(server, "GET", f"/k/{key}/artifacts/page.html", [self.host(server)])
+                self.assertEqual((status, body), (200, b"private-artifact"))
+                self.assert_refused(server, "GET", "/k/wrong/artifacts/page.html", [self.host(server)], 401)
+                self.assert_refused(server, "GET", f"/k/{server.access.token}/artifacts/page.html",
+                                    [self.host(server)], 401)
+                for path in (data, "/artifacts/../runs/run.json", "/logs/run/task"):
+                    self.assert_refused(server, "GET", f"/k/{key}{path}", [self.host(server)], 404)
+
+    def test_native_origins_get_a_preflight_that_allows_the_token_header(self):
+        for server, data in self.servers:
+            for origin in sorted(ringer.HUD_NATIVE_ORIGINS):
+                with self.subTest(server=type(server).__name__, origin=origin):
+                    head, _ = self.exchange(server, "OPTIONS", data, [self.host(server), ("Origin", origin)])
+                    lines = head.decode().split("\r\n")
+                    self.assertIn("204", lines[0])
+                    self.assertIn(f"Access-Control-Allow-Origin: {origin}", lines)
+                    self.assertIn(f"Access-Control-Allow-Headers: {ringer.RINGSIDE_TOKEN_HEADER}", lines)
+                    self.assertIn("Access-Control-Allow-Methods: GET, POST", lines)
+
+    def test_an_app_without_the_token_command_is_told_to_update(self):
+        hud = self.servers[0][0]
+        native = [self.host(hud), ("Origin", "tauri://localhost")]
+        status, body = self.request(hud, "GET", "/api/models", native)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["error"], ringer.RINGSIDE_OLD_APP_MESSAGE)
+        self.assertEqual(self.request(hud, "GET", "/api/runs", native)[0], 401)
+        self.assertEqual(self.request(hud, "GET", "/api/models", native + [
+            (ringer.RINGSIDE_TOKEN_HEADER, "stale")])[0], 401)
+
+    def test_open_folder_opens_only_a_real_run_folder(self):
+        hud = self.servers[0][0]
+        (self.deliverables / "file-run").write_text("not a folder")
+        (self.deliverables / "real").mkdir()
+        if POSIX:
+            (self.deliverables / "linked").symlink_to(self.deliverables / "real", target_is_directory=True)
+        own = [self.host(hud), ("Origin", f"http://127.0.0.1:{hud.port}"), self.token(hud)]
+        with mock.patch.object(ringer.sys, "platform", "darwin"), mock.patch.object(ringer.subprocess, "Popen") as popen:
+            for query in ("", "?run=", "?run=missing", "?run=file-run", "?run=linked", "?run=.."):
+                with self.subTest(query=query):
+                    self.assertEqual(self.request(hud, "POST", "/api/open-folder" + query, own)[0], 404)
+            popen.assert_not_called()
+
+
+@unittest.skipUnless(POSIX, "owner and mode checks are POSIX-only")
+class TokenFileTests(InMemoryServersCase):
+    def setUp(self):
+        super().setUp()
+        self.hud = self.servers[0][0]
+        self.path = self.root / ringer.HUD_TOKEN_FILENAME
+
+    def test_start_writes_a_private_token_file_that_stop_removes(self):
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(ringer.read_hud_token(self.root), self.hud.access.token)
+        self.hud.stop()
+        self.assertFalse(self.path.exists())
+
+    def test_stop_keeps_the_file_for_self_update_and_never_removes_another_huds(self):
+        self.hud.stop(keep_token=True)
+        self.assertEqual(ringer.read_hud_token(self.root), self.hud.access.token)
+        reused = ringer.PersistentHudServer(self.root, preferred_port=0, open_viewer=False,
+                                            token=ringer.read_hud_token(self.root))
+        self.assertEqual(reused.access.artifact_key, self.hud.access.artifact_key)
+        ringer.write_private_file(self.path, "another-hud")
+        self.hud.stop()
+        self.assertEqual(ringer.read_hud_token(self.root), "another-hud")
+
+    def test_token_is_read_only_from_a_regular_file_this_account_owns(self):
+        with mock.patch.object(ringer.os, "getuid", return_value=os.getuid() + 1):
+            self.assertIsNone(ringer.read_hud_token(self.root))
+        target = self.root / "elsewhere"
+        self.path.rename(target)
+        self.path.symlink_to(target)
+        self.assertIsNone(ringer.read_hud_token(self.root))
+        self.path.unlink()
+        self.path.mkdir()
+        self.assertIsNone(ringer.read_hud_token(self.root))
+
+
+class StubHandler(BaseHTTPRequestHandler):
+    routes: dict = {}
+
+    def do_GET(self):  # noqa: N802
+        status, body = self.routes.get(self.path, (404, b""))
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        return
+
+
+class CliSignInTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state_dir = Path(temp.name)
+
+    def stub(self, routes):
+        handler = type("Routes", (StubHandler,), {"routes": routes})
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return httpd.server_address[1]
+
+    def start_hud(self):
+        server = ringer.PersistentHudServer(self.state_dir, preferred_port=0, open_viewer=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            port = server.start()
+        self.addCleanup(server.stop)
+        return server, port
+
+    def test_hud_is_alive_knows_new_and_older_huds_and_nothing_else(self):
+        _server, port = self.start_hud()
+        self.assertTrue(ringer.hud_is_alive(port))
+        older = self.stub({"/api/runs": (200, b'{"runs": []}')})
+        self.assertTrue(ringer.hud_is_alive(older))
+        self.assertFalse(ringer.hud_is_alive(self.stub({})))
+        self.assertFalse(ringer.hud_is_alive(self.stub({"/healthz": (200, b'{"service": "other"}')})))
+        self.assertFalse(ringer.hud_is_alive(self.stub({"/healthz": (500, b""), "/api/runs": (200, b"")})))
+
+    def test_cli_mints_a_launch_code_that_signs_in_once(self):
+        server, port = self.start_hud()
+        code = ringer.mint_launch_code(self.state_dir, port)
+        self.assertTrue(server.access.redeem_launch_code(code))
+        self.assertFalse(server.access.redeem_launch_code(code))
+        self.assertIsNone(ringer.mint_launch_code(self.state_dir / "other", port))
+
+    def test_terminal_link_carries_a_code_only_on_a_terminal(self):
+        url = "http://127.0.0.1:8700"
+        for tty, code, expected in ((True, "abc", f"{url}/#launch=abc"), (True, None, url), (False, "abc", url)):
+            with self.subTest(tty=tty, code=code):
+                stdout = mock.Mock(isatty=mock.Mock(return_value=tty))
+                with mock.patch.object(ringer.sys, "stdout", stdout):
+                    self.assertEqual(ringer.terminal_link(url, lambda: code), expected)
+
+    def test_open_ringside_signs_in_through_a_private_page_or_falls_back_to_the_url(self):
+        with mock.patch.object(ringer, "open_in_browser") as opener:
+            ringer.open_ringside(self.state_dir, 8799)
+            opener.assert_called_once_with("http://127.0.0.1:8799")
+            opener.reset_mock()
+            with mock.patch.object(ringer, "mint_launch_code", return_value="abc"):
+                ringer.open_ringside(self.state_dir, 8799)
+        page = ringer.launch_page_path(self.state_dir, 8799)
+        opener.assert_called_once_with(str(page))
+        self.assertIn('content="0;url=http://127.0.0.1:8799/#launch=abc"', page.read_text())
+        if POSIX:
+            self.assertEqual(page.stat().st_mode & 0o777, 0o600)
+
+
+class SelfUpdateTokenTests(unittest.TestCase):
+    def test_self_update_re_exec_keeps_the_token_for_the_open_tabs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            (repo / ".git").mkdir()
+            config = ringer.dataclass_replace(hud_config(repo), update=ringer.UpdateConfig(auto=False, check_interval_s=0))
+            server = mock.Mock()
+            reexec = threading.Event()
+            calls = []
+            runner = mock.Mock(return_value=mock.Mock(returncode=0, stdout="new-head"))
+            with mock.patch.object(ringer.shutil, "which", return_value="/usr/bin/git"):
+                ringer.start_hud_update_maintenance(
+                    config, server, recorded_running_head="old-head", argv=["ringer.py", "hud"],
+                    repo_dir=repo, script_path=repo / "ringer.py", runner=runner,
+                    execve=lambda *args: (calls.append(args), reexec.set()), environ={},
+                )
+                self.assertTrue(reexec.wait(5))
+        server.stop.assert_called_once_with(keep_token=True)
+        self.assertEqual(calls[0][2][ringer.HUD_KEEP_TOKEN_ENV], "1")
+
+    def test_hud_reuses_the_token_only_when_asked_and_does_not_pass_the_switch_on(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = hud_config(Path(temp))
+            config.state_dir.mkdir()
+            ringer.write_private_file(config.state_dir / ringer.HUD_TOKEN_FILENAME, "kept")
+            for env, expected in (({ringer.HUD_KEEP_TOKEN_ENV: "1"}, "kept"), ({}, None)):
+                with self.subTest(env=env), mock.patch.dict(os.environ, env), \
+                        mock.patch.object(ringer, "hud_is_alive", return_value=False), \
+                        mock.patch.object(ringer, "PersistentHudServer") as server_class, \
+                        mock.patch.object(ringer, "start_hud_update_maintenance"), \
+                        mock.patch.object(ringer.time, "sleep", side_effect=KeyboardInterrupt), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    ringer.run_persistent_hud(config, port=None, open_viewer=False)
+                    self.assertNotIn(ringer.HUD_KEEP_TOKEN_ENV, os.environ)
+                self.assertEqual(server_class.call_args.kwargs["token"], expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

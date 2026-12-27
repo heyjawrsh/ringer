@@ -69,6 +69,15 @@ fn hud_server_url() -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+/// The running HUD's per-start token, which every HUD data request must carry.
+#[tauri::command]
+fn hud_token() -> Result<String, String> {
+    let path = load_state_dir().join("hud-token");
+    fs::read_to_string(&path)
+        .map(|token| token.trim().to_string())
+        .map_err(|err| format!("Ringside HUD token unavailable at {}: {err}", path.display()))
+}
+
 #[tauri::command]
 fn toggle_collapse<R: Runtime>(
     window: WebviewWindow<R>,
@@ -223,6 +232,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             hide_window,
             hud_server_url,
+            hud_token,
             toggle_collapse,
             resize_main_window,
             read_artifact_library,

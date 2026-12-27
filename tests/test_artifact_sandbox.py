@@ -43,8 +43,11 @@ class ArtifactSandboxTests(unittest.TestCase):
             ringer.Dashboard(alias / "runs" / "run-id.json", preferred_port=0, open_viewer=False),
         ]
         self.ports = []
+        self.tokens = {}
         for server in servers:
-            self.ports.append(server.start())
+            port = server.start()
+            self.ports.append(port)
+            self.tokens[port] = server.access.token
             self.addCleanup(server.stop)
 
     def write(self, relative, body=None):
@@ -56,7 +59,8 @@ class ArtifactSandboxTests(unittest.TestCase):
     def request(self, port, relative):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
         try:
-            conn.request("GET", "/artifacts/" + quote(relative, safe="/%"))
+            conn.request("GET", "/artifacts/" + quote(relative, safe="/%"),
+                         headers={ringer.RINGSIDE_TOKEN_HEADER: self.tokens[port]})
             response = conn.getresponse()
             return response.status, response.headers, response.read()
         finally:

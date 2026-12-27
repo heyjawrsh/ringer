@@ -20,7 +20,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -69,7 +69,7 @@ class HudReuseTabTests(unittest.TestCase):
     def test_alive_recent_viewer_reuses_tab_and_prints_one_line(self) -> None:
         self.run_hud()
         self.opener.assert_not_called()
-        self.lookup.assert_called_once_with(8700)
+        self.lookup.assert_called_once_with(self.config.state_dir, 8700)
         self.assertEqual(
             "Ringside is already open in a browser tab: http://127.0.0.1:8700 "
             "(not opening another; use --force-open to open one anyway)\n",
@@ -125,7 +125,7 @@ class HudReuseTabTests(unittest.TestCase):
             with contextlib.redirect_stdout(self.output):
                 ringer.ensure_hud_running(self.config, open_browser=True)
         self.popen.assert_called_once()
-        self.lookup.assert_called_once_with(8700)
+        self.lookup.assert_called_once_with(self.config.state_dir, 8700)
         self.opener.assert_not_called()
 
     def test_ensure_fresh_hud_lookup_failure_opens_once(self) -> None:
@@ -152,20 +152,35 @@ class HudReuseTabTests(unittest.TestCase):
 
 
 class HudViewerLookupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(temp.cleanup)
+        self.state_dir = Path(temp.name)
+
     def test_lookup_uses_viewer_endpoint_and_short_timeout(self) -> None:
         for value, expected in ((3.0, 3.0), (None, None), (True, None), ("3", None)):
             with self.subTest(value=value):
                 response = io.BytesIO(json.dumps({"seconds_since_viewer": value}).encode())
                 with mock.patch.object(ringer.urllib.request, "urlopen", return_value=response) as lookup:
-                    self.assertEqual(expected, ringer.hud_viewer_seconds_since_ping(8701))
-                lookup.assert_called_once_with("http://127.0.0.1:8701/api/viewer-status", timeout=1)
+                    self.assertEqual(expected, ringer.hud_viewer_seconds_since_ping(self.state_dir, 8701))
+                request = lookup.call_args.args[0]
+                self.assertEqual("http://127.0.0.1:8701/api/viewer-status", request.full_url)
+                self.assertEqual({"timeout": 1}, lookup.call_args.kwargs)
+
+    def test_lookup_sends_the_token_from_the_state_dir(self) -> None:
+        ringer.write_private_file(self.state_dir / ringer.HUD_TOKEN_FILENAME, "secret-token\n")
+        response = io.BytesIO(json.dumps({"seconds_since_viewer": 1.0}).encode())
+        with mock.patch.object(ringer.urllib.request, "urlopen", return_value=response) as lookup:
+            ringer.hud_viewer_seconds_since_ping(self.state_dir, 8701)
+        request = lookup.call_args.args[0]
+        self.assertEqual("secret-token", request.get_header(ringer.RINGSIDE_TOKEN_HEADER.capitalize()))
 
     def test_missing_endpoint_and_invalid_json_are_not_recent_viewers(self) -> None:
         error = HTTPError("http://127.0.0.1:8700/api/viewer-status", 404, "Not Found", None, None)
         with error, mock.patch.object(ringer.urllib.request, "urlopen", side_effect=error):
-            self.assertFalse(ringer.hud_has_recent_viewer(8700))
+            self.assertFalse(ringer.hud_has_recent_viewer(self.state_dir, 8700))
         with mock.patch.object(ringer.urllib.request, "urlopen", return_value=io.BytesIO(b"old HUD")):
-            self.assertFalse(ringer.hud_has_recent_viewer(8700))
+            self.assertFalse(ringer.hud_has_recent_viewer(self.state_dir, 8700))
 
 
 class HudViewerServerTests(unittest.TestCase):
@@ -176,21 +191,22 @@ class HudViewerServerTests(unittest.TestCase):
                 port = server.start()
             try:
                 base = f"http://127.0.0.1:{port}"
-                with urlopen(f"{base}/api/viewer-status", timeout=5) as response:
+                auth = {ringer.RINGSIDE_TOKEN_HEADER: server.access.token}
+                with urlopen(Request(f"{base}/api/viewer-status", headers=auth), timeout=5) as response:
                     self.assertEqual(200, response.status)
                     self.assertEqual("no-store", response.headers["Cache-Control"])
                     self.assertEqual({"seconds_since_viewer": None}, json.load(response))
-                self.assertIsNone(ringer.hud_viewer_seconds_since_ping(port))
-                with urlopen(f"{base}/api/viewer-ping", timeout=5) as response:
+                self.assertIsNone(ringer.hud_viewer_seconds_since_ping(Path(temp), port))
+                with urlopen(Request(f"{base}/api/viewer-ping", headers=auth), timeout=5) as response:
                     self.assertEqual(204, response.status)
                     self.assertEqual("no-store", response.headers["Cache-Control"])
                     self.assertEqual(b"", response.read())
-                with urlopen(f"{base}/api/viewer-status", timeout=5) as response:
+                with urlopen(Request(f"{base}/api/viewer-status", headers=auth), timeout=5) as response:
                     seconds = json.load(response)["seconds_since_viewer"]
                 self.assertIsInstance(seconds, float)
                 self.assertGreaterEqual(seconds, 0)
                 self.assertLess(seconds, 5)
-                self.assertTrue(ringer.hud_has_recent_viewer(port))
+                self.assertTrue(ringer.hud_has_recent_viewer(Path(temp), port))
             finally:
                 server.stop()
 

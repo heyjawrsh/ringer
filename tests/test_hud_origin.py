@@ -13,7 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ringer
 
 
-class HudOriginTests(unittest.TestCase):
+class InMemoryServersCase(unittest.TestCase):
+    """Both local servers, with the real nested Handler classes and no socket."""
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -40,17 +42,27 @@ class HudOriginTests(unittest.TestCase):
                 server.start()
             self.addCleanup(server.stop)
 
-    def request(self, server, method, target, headers):
+    def exchange(self, server, method, target, headers, body=b""):
         lines = [f"{method} {target} HTTP/1.1"]
         lines.extend(f"{key}: {value}" for key, value in headers)
-        lines.extend(["Connection: close", "Content-Length: 0", "", ""])
+        lines.extend(["Connection: close", f"Content-Length: {len(body)}", "", ""])
         output = io.BytesIO()
         connection = mock.Mock()
-        connection.makefile.return_value = io.BytesIO("\r\n".join(lines).encode("ascii"))
+        connection.makefile.return_value = io.BytesIO("\r\n".join(lines).encode("ascii") + body)
         connection.sendall.side_effect = output.write
         server.httpd.RequestHandlerClass(connection, ("127.0.0.1", 12345), server.httpd)
-        head, _, body = output.getvalue().partition(b"\r\n\r\n")
-        return int(head.split()[1]), body
+        head, _, response_body = output.getvalue().partition(b"\r\n\r\n")
+        # The token is never a cookie: cookies reach every server on the loopback.
+        self.assertNotIn(b"set-cookie", head.lower())
+        return head, response_body
+
+    def request(self, server, method, target, headers, body=b""):
+        head, response_body = self.exchange(server, method, target, headers, body)
+        return int(head.split()[1]), response_body
+
+    @staticmethod
+    def token(server):
+        return (ringer.RINGSIDE_TOKEN_HEADER, server.access.token)
 
     def assert_refused(self, server, method, target, headers, status=403):
         actual, body = self.request(server, method, target, headers)
@@ -60,11 +72,13 @@ class HudOriginTests(unittest.TestCase):
         self.assertNotIn(b"private-run", body)
         self.assertNotIn(b"private-artifact", body)
 
+
+class HudOriginTests(InMemoryServersCase):
     def test_browser_requests_and_root_navigation(self):
         for server, data in self.servers:
             for name in ("localhost", "127.0.0.1", "LOCALHOST"):
                 host = f"{name}:{server.port}"
-                headers = [("Host", host)]
+                headers = [("Host", host), self.token(server)]
                 for path in ("/", data, "/artifacts/page.html"):
                     for extra in ([], [("Sec-Fetch-Site", "same-origin")],
                                   [("Origin", f"http://{host.lower()}"), ("Sec-Fetch-Site", "none")]):
@@ -125,7 +139,7 @@ class HudOriginTests(unittest.TestCase):
             for origin in sorted(ringer.HUD_NATIVE_ORIGINS):
                 with self.subTest(server=type(server).__name__, origin=origin):
                     status, body = self.request(server, "GET", data, [
-                        ("Host", host), ("Origin", origin), ("Sec-Fetch-Site", "cross-site")])
+                        ("Host", host), ("Origin", origin), ("Sec-Fetch-Site", "cross-site"), self.token(server)])
                     self.assertEqual(status, 200)
                     self.assertIn(b"private-run", body)
             self.assert_refused(server, "GET", data, [("Host", f"evil.example:{server.port}"),
@@ -139,19 +153,17 @@ class HudOriginTests(unittest.TestCase):
         with mock.patch.object(ringer.sys, "platform", "darwin"), mock.patch.object(ringer.subprocess, "Popen") as popen:
             for name in ("localhost", "127.0.0.1", "LOCALHOST"):
                 host = f"{name}:{server.port}"
-                own = [("Host", host), ("Origin", "http://" + host.lower())]
+                own = [("Host", host), ("Origin", "http://" + host.lower()), self.token(server)]
                 for extra in ([], [("Sec-Fetch-Site", "same-origin")], [("Origin", "null")]):
-                    self.assert_refused(server, "POST", target, [("Host", host)] + extra)
+                    self.assert_refused(server, "POST", target, [("Host", host), self.token(server)] + extra)
                 self.assert_refused(server, "GET", target, own, 405)
                 for bad in ("http://" + host + target, "/" + target):
                     self.assert_refused(server, "POST", bad, own, 400)
                 popen.assert_not_called()
-                for query, folder in ((target, run_dir), ("/api/open-folder", self.deliverables),
-                                      ("/api/open-folder?run=missing", self.root / "artifacts")):
-                    self.assertEqual(self.request(server, "POST", query, own)[0], 204)
-                    popen.assert_called_once_with(["open", str(folder.resolve())],
-                                                 stdout=ringer.subprocess.DEVNULL, stderr=ringer.subprocess.DEVNULL)
-                    popen.reset_mock()
+                self.assertEqual(self.request(server, "POST", target, own)[0], 204)
+                popen.assert_called_once_with(["open", str(run_dir.resolve())],
+                                             stdout=ringer.subprocess.DEVNULL, stderr=ringer.subprocess.DEVNULL)
+                popen.reset_mock()
             dashboard = self.servers[1][0]
             host = f"localhost:{dashboard.port}"
             self.assertEqual(self.request(dashboard, "POST", target,
