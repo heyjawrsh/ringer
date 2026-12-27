@@ -405,21 +405,29 @@ class LaunchPageFolderTests(unittest.TestCase):
         downloads = self.home / "Downloads"
         downloads.mkdir()
         write_private_file = ringer.write_private_file
+        # How the folder's files read back, whatever mode was asked for, and the uid of the
+        # account the HUD runs as: another uid than the file's stands for a mount with uid=.
+        folders = {
+            "world-readable, as WSL's /mnt/c": (0o777, os.getuid()),
+            "group-readable": (0o640, os.getuid()),
+            "owned by another account": (0o600, os.getuid() + 1),
+        }
+        for folder, (mode, account_uid) in folders.items():
+            with self.subTest(folder=folder):
+                def write_to_folder(path, text):
+                    write_private_file(path, text)
+                    if path.parent == downloads:
+                        os.chmod(path, mode)
 
-        def write_on_windows_drive(path, text):
-            # A download folder linked into WSL's /mnt/c: the file reads back 0777 whatever was asked.
-            write_private_file(path, text)
-            if path.parent == downloads:
-                os.chmod(path, 0o777)
-
-        stderr = io.StringIO()
-        with mock.patch.object(ringer, "write_private_file", side_effect=write_on_windows_drive), \
-                contextlib.redirect_stderr(stderr):
-            page, _run = self.open_on("linux", FileNotFoundError())
-        self.assertEqual(page.parent, self.home / "ringer-home")
-        self.assert_private_launch_page(page)
-        self.assertEqual(list(downloads.iterdir()), [])
-        self.assertIn("use the printed link", stderr.getvalue())
+                stderr = io.StringIO()
+                with mock.patch.object(ringer, "write_private_file", side_effect=write_to_folder), \
+                        mock.patch.object(ringer.os, "getuid", return_value=account_uid), \
+                        contextlib.redirect_stderr(stderr):
+                    page, _run = self.open_on("linux", FileNotFoundError())
+                self.assertEqual(page.parent, self.home / "ringer-home")
+                self.assert_private_launch_page(page)
+                self.assertEqual(list(downloads.iterdir()), [])
+                self.assertIn("use the printed link", stderr.getvalue())
 
 
 class LaunchPageCleanupTests(InMemoryServersCase):
