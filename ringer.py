@@ -5574,17 +5574,6 @@ def artifact_is_ringer_generated(artifact_root, relative_parts):
         return False
 
 
-def resolve_artifact_http_path(artifact_root: Path, request_path: str) -> Path | None:
-    if not request_path.startswith("/artifacts/"):
-        return None
-    parts = urllib.parse.unquote(request_path[len("/artifacts/") :]).split("/")
-    if any(part in ("", ".", "..") or "\0" in part for part in parts):
-        return None
-    # Preserve the lexical location; serving must use _artifact_open_checked,
-    # not reopen this pathname or resolve links below the trusted root.
-    return artifact_root.resolve().joinpath(*parts)
-
-
 def task_log_path_from_state(state_path: Path, task_key: str) -> Path | None:
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
