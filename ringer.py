@@ -11265,12 +11265,10 @@ def file_is_private(path: Path) -> bool:
     """Whether path, as written, is a regular file only this account can read.
 
     Measured on the file, not assumed from the mode it was created with: a WSL /mnt/c
-    drive reports every file as 0777 whatever mode was asked for.
+    drive reports every file as 0777 whatever mode was asked for. POSIX only: off Linux the
+    page is already in the ringer home, so write_launch_page never asks.
     """
     info = os.lstat(path)
-    if not hasattr(os, "getuid"):
-        # Windows modes and uids say nothing about who can read a file; ACLs do.
-        return stat.S_ISREG(info.st_mode)
     return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
 
 

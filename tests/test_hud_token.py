@@ -377,6 +377,7 @@ class LaunchPageFolderTests(unittest.TestCase):
         if POSIX:
             self.assertEqual(page.stat().st_mode & 0o777, 0o600)
 
+    @unittest.skipUnless(POSIX, "the download folder's privacy check reads POSIX owners and modes")
     def test_on_linux_the_page_goes_to_the_download_folder_a_snap_browser_can_read(self):
         named = self.home / "Descargas"
         named.mkdir()
