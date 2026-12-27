@@ -95,6 +95,30 @@ class HudOriginTests(InMemoryServersCase):
                 self.assertEqual(self.request(server, "GET", "/", headers + [
                     ("Origin", "http://evil.example"), ("Sec-Fetch-Site", "cross-site")])[0], 200)
 
+    def test_a_cross_site_request_for_a_keyed_artifact_is_refused(self):
+        # A link can carry the artifact key, so the browser checks still guard /k/ routes.
+        for server, _ in self.servers:
+            host = ("Host", f"127.0.0.1:{server.port}")
+            target = f"/k/{server.access.artifact_key}/artifacts/page.html"
+            with self.subTest(server=type(server).__name__, site="same-origin"):
+                status, body = self.request(server, "GET", target, [host, ("Sec-Fetch-Site", "same-origin")])
+                self.assertEqual((status, body), (200, b"private-artifact"))
+            for extra in (("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Site", "same-site"),
+                          ("Origin", "http://evil.example")):
+                with self.subTest(server=type(server).__name__, extra=extra):
+                    self.assert_refused(server, "GET", target, [host, extra])
+
+    def test_a_look_alike_native_origin_is_refused_even_with_the_token(self):
+        # The native exemption is an exact match; a prefix would admit any site named tauri.localhost.*.
+        for server, data in self.servers:
+            host = ("Host", f"127.0.0.1:{server.port}")
+            for origin in ("http://tauri.localhost.evil.test", "https://tauri.localhost.evil.test",
+                           "tauri://localhost.evil.test"):
+                with self.subTest(server=type(server).__name__, origin=origin):
+                    head, body = self.exchange(server, "GET", data, [host, ("Origin", origin), self.token(server)])
+                    self.assertEqual((int(head.split()[1]), body), (403, b"forbidden"))
+                    self.assertNotIn(b"access-control-allow-origin", head.lower())
+
     def test_host_validation_and_duplicate_headers_before_dispatch(self):
         for server, data in self.servers:
             host = f"localhost:{server.port}"
