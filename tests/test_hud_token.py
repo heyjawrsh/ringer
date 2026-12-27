@@ -441,49 +441,142 @@ class LaunchPageCleanupTests(InMemoryServersCase):
                     self.assertEqual([page for page in other if not page.exists()], [])
 
 
-@unittest.skipUnless(POSIX, "SIGTERM is delivered as a signal only on POSIX")
-class StopOnSigtermTests(unittest.TestCase):
-    def test_sigterm_stops_the_hud_like_ctrl_c_and_removes_only_its_own_files(self):
+# `ringer.py hud` with its start interrupted after the bind, before the serve thread runs.
+# A child process, so a stop that hangs fails on a timeout instead of blocking the suite,
+# and so the HUD runs on a main thread, the only one that handles SIGTERM.
+INTERRUPTED_START = """
+import os, signal, sys, threading
+root, mode, port, hud_args = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4:]
+sys.path.insert(0, root)
+import ringer
+
+write_private_file = ringer.write_private_file
+def write_then_interrupt(path, text):
+    write_private_file(path, text)
+    if path == ringer.hud_token_path(port) and mode == "sigterm":
+        os.kill(os.getpid(), signal.SIGTERM)
+    if path == ringer.hud_token_path(port) and mode == "ctrl-c":
+        raise KeyboardInterrupt
+ringer.write_private_file = write_then_interrupt
+
+thread_start = threading.Thread.start
+def start_or_fail(thread):
+    if mode == "thread-start-fails" and thread.name == "ringer-hud":
+        raise RuntimeError("can't start new thread")
+    thread_start(thread)
+threading.Thread.start = start_or_fail
+
+sys.exit(ringer.main(hud_args))
+"""
+
+
+class HudStopTests(unittest.TestCase):
+    """How a `ringer.py hud` process stops, and what it leaves behind."""
+
+    def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
-        isolate_home(self, root)
-        ringer_home = ringer.ringer_home()
-        ringer_home.mkdir()
-        config_path = root / "config.toml"
-        config_path.write_text(f"state_dir = {json.dumps(str(root / 'state'))}\n")
+        self.root = Path(temp.name)
+        isolate_home(self, self.root)
+        self.ringer_home = ringer.ringer_home()
+        self.ringer_home.mkdir()
+        config_path = self.root / "config.toml"
+        config_path.write_text(f"state_dir = {json.dumps(str(self.root / 'state'))}\n")
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
+            self.port = probe.getsockname()[1]
+        self.hud_args = ["--no-self-update", "--config", str(config_path),
+                         "hud", "--no-open", "--port", str(self.port)]
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("XDG_")}
+        self.env.pop("RINGER_CONFIG", None)
+        self.env["RINGER_NO_SELF_UPDATE"] = "1"
+
+    @unittest.skipUnless(POSIX, "SIGTERM is delivered as a signal only on POSIX")
+    def test_sigterm_stops_the_hud_like_ctrl_c_and_removes_only_its_own_files(self):
         # Another HUD's files, on another port: never this HUD's to remove.
-        other = [ringer.hud_token_path(port + 1), ringer_home / ringer.launch_page_name(port + 1)]
+        other = [ringer.hud_token_path(self.port + 1), self.ringer_home / ringer.launch_page_name(self.port + 1)]
         for path in other:
             path.write_text("another HUD")
-        env = {key: value for key, value in os.environ.items() if not key.startswith("XDG_")}
-        env.pop("RINGER_CONFIG", None)
-        env["RINGER_NO_SELF_UPDATE"] = "1"
-        log_path = root / "hud.log"
+        log_path = self.root / "hud.log"
         with log_path.open("wb") as log:
             # Detached as `run` starts it, so only a signal can stop it.
             hud = subprocess.Popen(
-                [sys.executable, str(ROOT / "ringer.py"), "--no-self-update", "--config", str(config_path),
-                 "hud", "--no-open", "--port", str(port)],
-                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, start_new_session=True,
+                [sys.executable, str(ROOT / "ringer.py"), *self.hud_args],
+                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=self.env, start_new_session=True,
             )
         self.addCleanup(lambda: hud.poll() is None and (hud.kill(), hud.wait()))
-        token = ringer.hud_token_path(port)
+        token = ringer.hud_token_path(self.port)
         deadline = time.monotonic() + 20
         while not token.exists() and hud.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(token.exists(), log_path.read_text())
         # Where `ringer.py hud` writes this HUD's launch page when there is no download folder.
-        page = ringer_home / ringer.launch_page_name(port)
+        page = self.ringer_home / ringer.launch_page_name(self.port)
         page.write_text("launch")
         os.kill(hud.pid, signal.SIGTERM)
         self.assertEqual(hud.wait(timeout=20), 0, log_path.read_text())
         self.assertIn("Ringside stopped.", log_path.read_text())
         self.assertEqual([path for path in (token, page) if path.exists()], [])
         self.assertEqual([path for path in other if not path.exists()], [])
+
+    def test_a_start_interrupted_before_serving_exits_and_removes_its_token(self):
+        # mode: (exit code, what the output says)
+        modes = {
+            "sigterm": (0, "Ringside stopped."),
+            "ctrl-c": (0, "Ringside stopped."),
+            "thread-start-fails": (2, "ringer.py: error: can't start new thread"),
+        }
+        for mode, (exit_code, said) in modes.items():
+            with self.subTest(mode=mode):
+                if mode == "sigterm" and not POSIX:
+                    self.skipTest("SIGTERM is delivered as a signal only on POSIX")
+                try:
+                    hud = subprocess.run(
+                        [sys.executable, "-c", INTERRUPTED_START, str(ROOT), mode, str(self.port), *self.hud_args],
+                        capture_output=True, text=True, stdin=subprocess.DEVNULL, env=self.env, timeout=20,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    self.fail(f"the HUD hung while stopping: {exc.stdout!r} {exc.stderr!r}")
+                self.assertEqual(hud.returncode, exit_code, hud.stdout + hud.stderr)
+                self.assertIn(said, hud.stdout + hud.stderr)
+                self.assertFalse(ringer.hud_token_path(self.port).exists(), hud.stdout + hud.stderr)
+
+
+class StopAfterAFailedStartTests(unittest.TestCase):
+    """stop() after a start that bound its port but never started serving."""
+
+    def test_stop_returns_and_releases_the_port_on_both_servers(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        isolate_home(self, root)
+        state = root / "runs" / "run.json"
+        state.parent.mkdir()
+        state.write_text(json.dumps({"tasks": []}))
+        servers = {
+            "ringer-hud": ringer.PersistentHudServer(root, preferred_port=0, open_viewer=False),
+            "ringer-dashboard": ringer.Dashboard(state, preferred_port=0, open_viewer=False),
+        }
+        thread_start = threading.Thread.start
+
+        def start_or_fail(thread):
+            if thread.name in servers:
+                raise RuntimeError("can't start new thread")
+            thread_start(thread)
+
+        for server in servers.values():
+            with self.subTest(server=type(server).__name__):
+                with mock.patch.object(threading.Thread, "start", start_or_fail), \
+                        self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+                    server.start()
+                stopped = []
+                # A daemon thread, so a stop that hangs fails the join below instead of blocking the suite.
+                stopper = threading.Thread(target=lambda: (server.stop(), stopped.append(True)), daemon=True)
+                stopper.start()
+                stopper.join(timeout=10)
+                self.assertEqual(stopped, [True], "stop() hung or raised")
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", server.port))
 
 
 class TerminalOutput(io.StringIO):

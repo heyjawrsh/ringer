@@ -5753,6 +5753,18 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+def stop_serving(httpd: ThreadingHTTPServer | None, thread: threading.Thread | None) -> None:
+    """Stop a local server and release its port, also after a start interrupted before it served."""
+    serving = thread if thread is not None and thread.is_alive() else None
+    if httpd is not None:
+        if serving is not None:
+            # shutdown() waits for serve_forever to return: with no serve thread it waits forever.
+            httpd.shutdown()
+        httpd.server_close()
+    if serving is not None:
+        serving.join(timeout=2)
+
+
 RINGSIDE_TOKEN_HEADER = "X-Ringside-Token"
 HUD_TOKEN_FILENAME = "hud-token"
 # Set only by the HUD's self-update re-exec, so the new process keeps the open tabs signed in.
@@ -6196,11 +6208,7 @@ class PersistentHudServer:
 
     def stop(self, *, keep_token: bool = False) -> None:
         """Stop serving; keep_token leaves the token file for a self-update re-exec to reuse."""
-        if self.httpd is not None:
-            self.httpd.shutdown()
-            self.httpd.server_close()
-        if self.thread is not None:
-            self.thread.join(timeout=2)
+        stop_serving(self.httpd, self.thread)
         if self.port is None:
             return
         # Another HUD may have bound this port since; its file is not ours to remove.
@@ -6329,11 +6337,7 @@ class Dashboard:
         return self.port
 
     def stop(self) -> None:
-        if self.httpd is not None:
-            self.httpd.shutdown()
-            self.httpd.server_close()
-        if self.thread is not None:
-            self.thread.join(timeout=2)
+        stop_serving(self.httpd, self.thread)
         if self.port is not None:
             remove_launch_pages(self.port)
 
