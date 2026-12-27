@@ -11537,8 +11537,8 @@ def run_persistent_hud(
     def stop_like_ctrl_c(_signum: int, _frame: Any) -> None:
         raise KeyboardInterrupt
 
-    # The HUD `run` starts is detached, so no Ctrl-C reaches it: kill, logout and shutdown send
-    # SIGTERM. Stop through the same cleanup, or its token file and launch page outlive it.
+    # The HUD `run` starts is detached, so no Ctrl-C reaches it: kill and shutdown send SIGTERM.
+    # Stop through the same cleanup, or its token file and launch page outlive it.
     # Only the main thread may set a handler.
     handles_sigterm = threading.current_thread() is threading.main_thread()
     previous_sigterm = signal.signal(signal.SIGTERM, stop_like_ctrl_c) if handles_sigterm else None
