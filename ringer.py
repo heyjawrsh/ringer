@@ -5705,6 +5705,8 @@ def serve_artifact_path(handler: BaseHTTPRequestHandler, artifact_root: Path, pa
         generated = False
     handler.send_response(status)
     handler.send_header("X-Content-Type-Options", "nosniff")
+    # A /k/ URL carries the artifact key: never send it on to a site an artifact links to.
+    handler.send_header("Referrer-Policy", "no-referrer")
     if not generated:
         handler.send_header("Content-Security-Policy", WORKER_ARTIFACT_CSP)
     handler.send_header("Content-Type", content_type)

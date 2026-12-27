@@ -88,6 +88,7 @@ class ArtifactSandboxTests(unittest.TestCase):
                 status, headers, body = self.request(port, relative)
                 self.assertEqual(status, 404)
                 self.assertEqual(headers.get_all("X-Content-Type-Options"), ["nosniff"])
+                self.assertEqual(headers.get_all("Referrer-Policy"), ["no-referrer"])
                 self.assertNotIn(self.REPLACEMENT, body)
 
     def test_generated_locations_and_worker_content_headers(self):
@@ -116,6 +117,8 @@ class ArtifactSandboxTests(unittest.TestCase):
                     self.assertEqual(status, 200)
                     self.assertEqual(body, self.ORIGINAL)
                     self.assertEqual(headers.get_all("X-Content-Type-Options"), ["nosniff"])
+                    # Generated and worker pages alike: the key in a /k/ URL never leaves as a Referer.
+                    self.assertEqual(headers.get_all("Referrer-Policy"), ["no-referrer"])
                     self.assertEqual(headers.get_all("Content-Security-Policy"),
                                      None if relative in generated else [self.CSP])
                     self.assertEqual(headers["Content-Type"], ringer.artifact_content_type(Path(relative)))
