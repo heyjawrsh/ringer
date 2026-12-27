@@ -1,5 +1,6 @@
 """Exercise worker-log refusal through the real runner and offline mock engine."""
 
+import asyncio
 import contextlib
 import errno
 import itertools
@@ -28,6 +29,9 @@ TASK_TIMEOUT_S = 5
 # The detached-grandchild run always lasts its timeout plus ringer's 5 s grace
 # for the output reader, so it uses the shortest timeout a task accepts.
 GRANDCHILD_TIMEOUT_S = 1
+# Longer than the 5 s ringer spends draining a pipe the grandchild holds after
+# a log failure, so elapsed time still tells that stop apart from a timeout.
+GRANDCHILD_FAULT_TIMEOUT_S = 10
 # As on base, a pipe a detached grandchild still holds is only closed when the
 # interpreter exits, after asyncio's loop has closed; asyncio prints this block.
 ASYNCIO_EXIT_NOISE = "Exception ignored in: <function BaseSubprocessTransport.__del__"
@@ -50,9 +54,14 @@ if os.environ.get("LOG_TEST_GRANDCHILD"):
     holder = subprocess.Popen([sys.executable, str(root / "holder.py"), str(root)],
                               start_new_session=True)
     (root / "holder.pid").write_text(str(holder.pid))
+if os.environ.get("LOG_TEST_REPORTED_MODEL"):
+    print("reported model: " + os.environ["LOG_TEST_REPORTED_MODEL"], flush=True)
 kind = os.environ["LOG_TEST_KIND"]
-if kind in ("writefault", "flushfault"):
+if kind in ("writefault", "flushfault", "floodfault"):
     print("trigger log write failure", flush=True)
+    if kind == "floodfault":
+        sys.stdout.write("x" * 1_000_000)
+        sys.stdout.flush()
     time.sleep(120)
 if kind in ("regular", "closefault"):
     raise SystemExit(0)
@@ -116,10 +125,13 @@ def run_driver(root):
 
     async def failing_tee(self, proc, log_fh, capture):
         procs.append(proc)
+        if kind == "floodfault":
+            # Let the flood fill the stream buffer until asyncio pauses the pipe.
+            await asyncio.sleep(0.5)
 
         class BrokenLog:
             def write(self, data):
-                if kind == "writefault":
+                if kind in ("writefault", "floodfault"):
                     raise PermissionError(13, "injected output write failure")
                 return log_fh.write(data)
 
@@ -150,18 +162,20 @@ def run_driver(root):
 
         return CloseFailure()
 
-    tee = failing_tee if kind in ("writefault", "flushfault") else original_tee
+    tee = failing_tee if kind in ("writefault", "flushfault", "floodfault") else original_tee
     with mock.patch.object(ringer.os, "fdopen", fdopen), mock.patch.object(
         ringer.RingerRunner, "_tee_stream", tee
     ), mock.patch.object(
         ringer, "build_failure_context", capture_context
     ):
+        started = time.monotonic()
         rc = ringer.main([
             "run", str(root / "manifest.json"), "--config", str(root / "config.toml"),
             "--no-dashboard", "--identity", "worker-log-test",
         ])
+        elapsed = time.monotonic() - started
     (root / "result.json").write_text(json.dumps({
-        "rc": rc, "contexts": contexts,
+        "rc": rc, "contexts": contexts, "elapsed": elapsed,
         "workers_stopped": all(p.returncode is not None for p in procs),
         "close_faults": len(closed_fds),
     }))
@@ -169,8 +183,8 @@ def run_driver(root):
 
 @unittest.skipIf(os.name == "nt", "POSIX worker-log fixtures: symlink, FIFO, Unix socket, fcntl")
 class WorkerLogNoFollowTests(unittest.TestCase):
-    def run_case(self, kind, *, worktrees=False, grandchild=False,
-                 timeout_s=TASK_TIMEOUT_S, max_attempts=None):
+    def run_case(self, kind, *, worktrees=False, grandchild=False, steering=False,
+                 reported_model=None, timeout_s=TASK_TIMEOUT_S, max_attempts=None):
         with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as cleanup:
             root = Path(temp)
             cleanup.callback(stop_holder, root)
@@ -189,9 +203,15 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                 f'args_template = [{json.dumps(str(root / "worker.py"))}, "{{spec}}"]',
                 'sandbox_args = []', 'full_access_args = []',
             ])
+            if reported_model:
+                config += '\nmodel_default = "expected-model"'
+                config += "\nmodel_report_regex = 'reported model: (\\S+)'"
+            if steering:
+                (root / "steering").mkdir()
+                config += f'\n[steering]\ndir = {json.dumps(str(root / "steering"))}'
             (root / "config.toml").write_text(config)
             check = 'echo checked >> "$LOG_TEST_ROOT/checks"; '
-            check += 'test -s done.txt' if kind in ("regular", "writefault", "flushfault", "closefault") else 'echo "FAIL: planted log"; exit 1'
+            check += 'test -s done.txt' if kind in ("regular", "writefault", "flushfault", "floodfault", "closefault") else 'echo "FAIL: planted log"; exit 1'
             manifest = {
                 "run_name": "worker-log-test", "workdir": str(root / "work"),
                 "max_parallel": 1, "worktrees": worktrees,
@@ -220,6 +240,8 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                        LOG_TEST_MOCK=str(ROOT / "engines/mock_worker.py"), PYTHONDONTWRITEBYTECODE="1")
             if grandchild:
                 env["LOG_TEST_GRANDCHILD"] = "1"
+            if reported_model:
+                env["LOG_TEST_REPORTED_MODEL"] = reported_model
             run = subprocess.run([sys.executable, __file__, "--driver", str(root)],
                                  env=env, capture_output=True, timeout=12)
             self.assertEqual(run.returncode, 0, run.stderr.decode())
@@ -233,10 +255,12 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                          json.dumps(result).encode(), run.stdout, run.stderr):
                 self.assertNotIn(secret.strip(), data)
             self.assertEqual((root / "worker-calls").read_text(), "called\n")
-            if kind in ("writefault", "flushfault", "closefault"):
+            if kind in ("writefault", "flushfault", "floodfault", "closefault"):
                 self.assertFalse((root / "checks").exists())
                 self.assertEqual(result["rc"], 1)
                 self.assertTrue(result["workers_stopped"])
+                # The log failure, not the task timeout, must be what stops the worker.
+                self.assertLess(result["elapsed"], timeout_s)
                 self.assertEqual(result["close_faults"], int(kind == "closefault"))
                 self.assertEqual(result["contexts"], [])
                 self.assertEqual((task["verdict"], task["status"], task["attempts"], task["setup_error"]),
@@ -271,13 +295,17 @@ class WorkerLogNoFollowTests(unittest.TestCase):
             else:
                 reason = {"symlink": "symlink", "hardlink": "hard-linked",
                           "readonly": "unwritable"}.get(kind, "not a regular file")
+                # The identity line is written after the first check, so its
+                # refusal ends the task before any retry.
+                attempts = 1 if reported_model else 2
                 self.assertEqual(result["rc"], 1)
                 self.assertEqual((task["verdict"], task["status"], task["attempts"], task["setup_error"]),
-                                 ("ERROR", "fail", 2, f"worker log refused ({reason})"))
+                                 ("ERROR", "fail", attempts, f"worker log refused ({reason})"))
                 self.assertEqual(run.stderr.decode().splitlines(),
                                  [f"[ringer.py] worker log refused ({reason}): task"])
                 prefix = "READ-ONLY LOG\n" if kind == "readonly" else ""
-                self.assertEqual(result["contexts"], [prefix + "FAIL: planted log"])
+                contexts = [] if reported_model else [prefix + "FAIL: planted log"]
+                self.assertEqual(result["contexts"], contexts)
                 self.assertEqual(ringer.tail_file_text(log, 4096), prefix)
                 self.assertEqual(task["deliverables"], [])
             for wrapper in (root / "state/artifacts/view").rglob("*.html"):
@@ -299,11 +327,57 @@ class WorkerLogNoFollowTests(unittest.TestCase):
     def test_output_write_failure_stops_worker_before_verification(self):
         self.run_case("writefault")
 
+    def test_output_write_failure_releases_the_pipe_of_a_worker_that_flooded_it(self):
+        # A pipe asyncio paused and nobody drains stays open until exit, when
+        # asyncio prints ASYNCIO_EXIT_NOISE into the stderr this case checks.
+        self.run_case("floodfault")
+
     def test_detached_grandchild_holding_the_output_still_lets_the_task_time_out(self):
         self.run_case("regular", grandchild=True, timeout_s=GRANDCHILD_TIMEOUT_S, max_attempts=1)
 
     def test_output_write_failure_stops_worker_while_a_detached_grandchild_holds_the_output(self):
-        self.run_case("writefault", grandchild=True)
+        self.run_case("writefault", grandchild=True, timeout_s=GRANDCHILD_FAULT_TIMEOUT_S)
+
+    def test_steering_line_is_not_written_through_a_planted_log(self):
+        self.run_case("symlink", steering=True)
+
+    def test_identity_mismatch_from_worker_output_is_not_written_through_a_planted_log(self):
+        self.run_case("symlink", reported_model="other-model")
+
+    def runner_with_planted_log(self, root):
+        sentinel = root / "sentinel"
+        sentinel.write_bytes(b"outside\n")
+        (root / "config.toml").write_text('\n'.join([
+            f'state_dir = {json.dumps(str(root / "state"))}',
+            '[eval]', 'backend = "jsonl"', f'jsonl_path = {json.dumps(str(root / "eval.jsonl"))}',
+            '[artifact]', 'enabled = false',
+        ]))
+        manifest = ringer.Manifest.from_obj({
+            "run_name": "planted-log", "workdir": str(root / "work"),
+            "tasks": [{"key": "task", "spec": "s", "check": "true", "expect_files": ["done.txt"]}],
+        })
+        runner = ringer.RingerRunner(manifest, ringer.AppConfig.load(root / "config.toml"),
+                                     "worker-log-test", dashboard_enabled=False)
+        runtime, = runner.runtimes
+        runtime.taskdir.mkdir(parents=True)
+        runtime.log_path.symlink_to(sentinel)
+        return runner, runtime, sentinel
+
+    def test_setup_error_line_is_not_written_through_a_planted_log(self):
+        with tempfile.TemporaryDirectory() as temp:
+            runner, runtime, sentinel = self.runner_with_planted_log(Path(temp))
+            with self.assertRaisesRegex(ringer.WorkerLogRefused, "^symlink$"):
+                asyncio.run(runner._record_prepare_error(runtime, "setup broke"))
+            self.assertEqual(sentinel.read_bytes(), b"outside\n")
+
+    def test_deliverable_copy_failure_line_is_not_written_through_a_planted_log(self):
+        with tempfile.TemporaryDirectory() as temp:
+            runner, runtime, sentinel = self.runner_with_planted_log(Path(temp))
+            (runtime.taskdir / "done.txt").write_text("done\n")
+            with mock.patch.object(ringer.shutil, "copy2", side_effect=OSError(errno.EIO, "copy broke")):
+                with self.assertRaisesRegex(ringer.WorkerLogRefused, "^symlink$"):
+                    runner._harvest_deliverables_on_pass(runtime)
+            self.assertEqual(sentinel.read_bytes(), b"outside\n")
 
     def test_output_flush_failure_stops_worker_before_verification(self):
         self.run_case("flushfault")
