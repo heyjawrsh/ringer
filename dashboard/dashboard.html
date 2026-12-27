@@ -1051,6 +1051,8 @@
     const TAURI_CONVERT_FILE_SRC = window.__TAURI__?.core?.convertFileSrc;
     const IS_TAURI = Boolean(TAURI_INVOKE);
     const INLINE_FRAME_ATTR = "src" + "doc";
+    // Inline worker HTML would run with this page's origin and session, so it gets no scripts.
+    const INLINE_FRAME_SANDBOX = "allow-same-origin allow-popups allow-popups-to-escape-sandbox";
     const REPORT_FILE_NAMES = ["report.md", "report.html"];
     const RUNNING_LOG_STATUSES = new Set(["running", "retrying"]);
 
@@ -2546,6 +2548,8 @@
       const frame = ensureArtifactFrame();
       if (opts.force || lastArtifactPath !== path || displayedArtifactSrc !== href) {
         frame.removeAttribute(INLINE_FRAME_ATTR);
+        // URL frames show ringer's live page, which needs its meta refresh, or a Tauri asset on another origin.
+        frame.removeAttribute("sandbox");
         const src = opts.force && opts.cacheBust !== false ? cacheBustHref(href, "ringside") : href;
         frame.setAttribute("src", src);
         displayedArtifactSrc = href;
@@ -2569,6 +2573,7 @@
       const staticHtml = stripMetaRefresh(html);
       if (opts.force || lastArtifactPath !== path || displayedArtifactHtml !== staticHtml || displayedArtifactSrc !== null) {
         frame.removeAttribute("src");
+        frame.setAttribute("sandbox", INLINE_FRAME_SANDBOX);
         frame[INLINE_FRAME_ATTR] = opts.force ? `${staticHtml}\n<!-- ringside-refresh:${Date.now()} -->` : staticHtml;
         displayedArtifactHtml = staticHtml;
         displayedArtifactSrc = null;

@@ -17,6 +17,15 @@ sys.path.insert(0, str(ROOT))
 
 import ringer  # noqa: E402
 
+# Both UIs show worker HTML inline with this sandbox: same origin for styles and
+# images, popups for links, and no scripts.
+PREVIEW_SANDBOX = "allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+
+
+def js_function(page, name):
+    start = page.index(f"function {name}(")
+    return page[start:page.index("\n    }\n", start)]
+
 
 class ArtifactSandboxTests(unittest.TestCase):
     CSP = "sandbox; default-src 'none'"
@@ -280,9 +289,21 @@ class ArtifactDescriptorTests(unittest.TestCase):
         creation = page.index('const iframe = document.createElement("iframe");')
         assignment = page.index("iframe.srcdoc = html;", creation)
         region = page[creation:assignment]
-        self.assertIn('iframe.setAttribute(\n        "sandbox",\n        "allow-same-origin allow-popups '
-                      'allow-popups-to-escape-sandbox",\n      );', region)
+        self.assertIn(f'iframe.setAttribute(\n        "sandbox",\n        "{PREVIEW_SANDBOX}",\n      );', region)
         self.assertNotIn("allow-scripts", region)
+
+    def test_dashboard_sandboxes_inline_artifacts_but_not_url_frames(self):
+        page = (ROOT / "dashboard" / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn(f'const INLINE_FRAME_SANDBOX = "{PREVIEW_SANDBOX}";', page)
+        # showArtifactHtml is the only place that puts HTML into the frame.
+        self.assertEqual(page.count("frame[INLINE_FRAME_ATTR] ="), 1)
+        inline = js_function(page, "showArtifactHtml")
+        self.assertLess(inline.index('frame.setAttribute("sandbox", INLINE_FRAME_SANDBOX);'),
+                        inline.index("frame[INLINE_FRAME_ATTR] ="))
+        # The live page reloads itself by meta refresh, which a sandbox without scripts blocks.
+        by_url = js_function(page, "showArtifactFrameHref")
+        self.assertLess(by_url.index('frame.removeAttribute("sandbox");'),
+                        by_url.index('frame.setAttribute("src", src);'))
 
 
 if __name__ == "__main__":
