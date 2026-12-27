@@ -172,6 +172,63 @@ class TokenFileTests(InMemoryServersCase):
         self.assertIsNone(ringer.read_hud_token(self.root))
 
 
+class TokenFileFallbackTests(unittest.TestCase):
+    """The token read for an os.open that cannot refuse links, forced on so it runs on every OS."""
+
+    def setUp(self):
+        patcher = mock.patch.object(ringer, "NOFOLLOW_OPENS", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / ringer.HUD_TOKEN_FILENAME
+        ringer.write_private_file(self.path, "the-token")
+
+    def test_reads_the_token_from_a_regular_file(self):
+        self.assertEqual(ringer.read_hud_token(self.root), "the-token")
+
+    def test_refuses_a_file_swapped_in_between_the_check_and_the_open(self):
+        real_open = os.open
+        fired = []
+
+        def open_swapping(path, flags, *args, **kwargs):
+            if not fired and os.fspath(path) == os.fspath(self.path):
+                fired.append(True)
+                swapped = self.root / "swapped"
+                swapped.write_text("swapped-token", encoding="utf-8")
+                os.replace(swapped, self.path)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(ringer.os, "open", side_effect=open_swapping):
+            self.assertIsNone(ringer.read_hud_token(self.root))
+        self.assertEqual(fired, [True])
+        self.assertEqual(ringer.read_hud_token(self.root), "swapped-token")
+
+    def test_refuses_a_link_a_directory_and_a_fifo(self):
+        target = self.root / "elsewhere"
+        self.path.rename(target)
+        with self.subTest("link"):
+            try:
+                self.path.symlink_to(target)
+            except OSError as error:  # Windows without Developer Mode or an admin shell
+                self.skipTest(f"this account cannot create symlinks: {error}")
+            self.assertIsNone(ringer.read_hud_token(self.root))
+            self.path.unlink()
+        self.path.mkdir()
+        self.assertIsNone(ringer.read_hud_token(self.root))
+        self.path.rmdir()
+        if hasattr(os, "mkfifo"):  # opening a FIFO with no writer would block the read
+            os.mkfifo(self.path)
+            result = []
+            reader = threading.Thread(target=lambda: result.append(ringer.read_hud_token(self.root)), daemon=True)
+            reader.start()
+            reader.join(timeout=3)
+            if reader.is_alive():
+                os.close(os.open(self.path, os.O_WRONLY | os.O_NONBLOCK))
+            self.assertEqual(result, [None])
+
+
 class StubHandler(BaseHTTPRequestHandler):
     routes: dict = {}
 

@@ -5509,14 +5509,60 @@ def read_active_runs_file() -> dict[str, Any]:
     return read_json_object(active_runs_path(), {})
 
 
+# Native Windows has no O_NOFOLLOW, O_DIRECTORY or dir_fd. There the artifact
+# and token reads check paths with lstat and compare identities instead.
+# os.lstat with dir_fd is fstatat, which os.supports_dir_fd lists under os.stat.
+NOFOLLOW_OPENS = (
+    hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and {os.open, os.stat} <= os.supports_dir_fd
+)
+
+
+def _same_file(listed, opened):
+    return (listed.st_dev, listed.st_ino) == (opened.st_dev, opened.st_ino)
+
+
+@contextlib.contextmanager
+def _artifact_open_resolved(artifact_root, relative_parts):
+    """Without no-follow opens, refuse any link or junction below the root by its resolved path."""
+    # On Windows a backslash or a drive inside one part would step out of the root.
+    if any(os.path.split(part) != ("", part) or os.path.splitdrive(part)[0] for part in relative_parts):
+        raise FileNotFoundError
+    root = os.path.realpath(artifact_root)
+    path = os.path.join(root, *relative_parts)
+    # lstat refuses a linked leaf, and anything but a regular file, before an open could block.
+    listed = os.lstat(path)
+    if not stat.S_ISREG(listed.st_mode):
+        raise FileNotFoundError
+    # realpath resolves symlinks and Windows junctions at every level, so equality refuses
+    # them all. It also refuses device names, and the trailing dots and spaces Windows drops.
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(path):
+        raise FileNotFoundError
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        # A file swapped in after the checks has another identity. These path checks
+        # are not atomic the way the dir_fd chain is: a writer below the root who swaps
+        # a directory for a link and back between them could still win a race.
+        if not _same_file(listed, os.fstat(fd)):
+            raise FileNotFoundError
+        yield fd
+    finally:
+        os.close(fd)
+
+
 @contextlib.contextmanager
 def _artifact_open_checked(artifact_root, relative_parts):
-    """Hold a no-follow directory chain and its regular leaf until the caller finishes."""
+    """Hold a checked regular leaf, and its no-follow directory chain where os.open has one, until the caller finishes."""
     if not relative_parts or any(
         not isinstance(part, str) or part in ("", ".", "..") or "/" in part or "\0" in part
         for part in relative_parts
     ):
         raise FileNotFoundError
+    if not NOFOLLOW_OPENS:
+        with _artifact_open_resolved(artifact_root, relative_parts) as fd:
+            yield fd
+        return
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     with contextlib.ExitStack() as stack:
         # The root itself is trusted and may have symlinked ancestors. Below it,
@@ -5768,12 +5814,21 @@ def read_hud_token(state_dir: Path) -> str | None:
     drive reports every file as 0777, and refusing a file other accounts can
     already read would only break sign-in, not protect the token.
     """
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    path = state_dir / HUD_TOKEN_FILENAME
+    listed = None
     try:
-        fd = os.open(state_dir / HUD_TOKEN_FILENAME, flags)
+        if NOFOLLOW_OPENS:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        else:
+            listed = os.lstat(path)
+            if not stat.S_ISREG(listed.st_mode):
+                return None
+            fd = os.open(path, os.O_RDONLY)
         with os.fdopen(fd, "r", encoding="utf-8") as stream:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
+                return None
+            if listed is not None and not _same_file(listed, info):
                 return None
             # Windows has no uid; its state dir sits in the user's profile.
             if hasattr(os, "getuid") and info.st_uid != os.getuid():

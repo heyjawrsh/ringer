@@ -43,7 +43,10 @@ class ArtifactSandboxTests(unittest.TestCase):
         self.artifacts.mkdir()
         # A trusted root may itself be reached through a symlinked ancestor.
         alias = self.base / "alias"
-        alias.symlink_to(state, target_is_directory=True)
+        try:
+            alias.symlink_to(state, target_is_directory=True)
+        except OSError as error:  # Windows without Developer Mode or an admin shell
+            self.skipTest(f"this account cannot create symlinks: {error}")
         self.served_root = alias / "artifacts"
         self.secret = self.base / "secret.html"
         self.secret.write_bytes(self.REPLACEMENT)
@@ -234,7 +237,115 @@ class ArtifactSandboxTests(unittest.TestCase):
                             outside.rmdir()
 
 
+class ArtifactSandboxResolvedFallbackTests(ArtifactSandboxTests):
+    """The same isolation through the path-checking fallback that native Windows uses."""
+
+    def setUp(self):
+        patcher = mock.patch.object(ringer, "NOFOLLOW_OPENS", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+
+class ArtifactResolvedFallbackTests(unittest.TestCase):
+    """The fallback for an os.open that cannot refuse links, forced on so it runs on every OS."""
+
+    SECRET = b"outside secret"
+
+    def setUp(self):
+        patcher = mock.patch.object(ringer, "NOFOLLOW_OPENS", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.root = self.base / "artifacts"
+        (self.root / "live").mkdir(parents=True)
+        (self.root / "live" / "report.html").write_bytes(b"original")
+        self.secret = self.base / "secret.html"
+        self.secret.write_bytes(self.SECRET)
+
+    def serve(self, relative):
+        handler = mock.Mock(wfile=io.BytesIO())
+        self.assertTrue(ringer.serve_artifact_path(handler, self.root, "/artifacts/" + quote(relative, safe="/%")))
+        headers = {call.args[0]: call.args[1] for call in handler.send_header.call_args_list}
+        return handler.send_response.call_args.args[0], headers, handler.wfile.getvalue()
+
+    def assert_refused(self, relative):
+        with self.subTest(relative=relative):
+            status, headers, body = self.serve(relative)
+            self.assertEqual(status, 404)
+            self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+            self.assertNotIn(self.SECRET, body)
+
+    def link(self, link, target):
+        """Make a symlink, or on Windows without the privilege a directory junction; False if neither."""
+        try:
+            link.symlink_to(target, target_is_directory=target.is_dir())
+            return True
+        except OSError:
+            if os.name != "nt" or not target.is_dir():
+                return False
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+        return True
+
+    def test_serves_regular_files_with_their_sandbox_headers(self):
+        page = self.root / "deliverables" / "run" / "task" / "page.html"
+        page.parent.mkdir(parents=True)
+        page.write_bytes(b"worker page")
+        status, headers, body = self.serve("live/report.html")
+        self.assertEqual((status, body), (200, b"original"))
+        self.assertNotIn("Content-Security-Policy", headers)
+        status, headers, body = self.serve("deliverables/run/task/page.html")
+        self.assertEqual((status, body), (200, b"worker page"))
+        self.assertEqual(headers["Content-Security-Policy"], ArtifactSandboxTests.CSP)
+
+    def test_refuses_paths_that_leave_the_root(self):
+        # Backslashes and drives separate paths only on Windows; elsewhere these name missing files.
+        for relative in ["../secret.html", "live/../../secret.html", "..\\secret.html",
+                         "live\\..\\..\\secret.html", str(self.secret), "live/missing.html", "live",
+                         "live/report.html/", "live/%00.html"]:
+            self.assert_refused(relative)
+
+    def test_refuses_links_and_junctions_below_the_root(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "page.html").write_bytes(self.SECRET)
+        links = [
+            ("linked.html", self.secret, ""),
+            ("live/alias.html", self.root / "live" / "report.html", ""),
+            ("linked-dir", outside, "/page.html"),
+            ("inner-dir", self.root / "live", "/report.html"),
+        ]
+        made = [name for name, target, _ in links if self.link(self.root / name, target)]
+        if not made:
+            self.skipTest("this account can create neither symlinks nor junctions")
+        for name, _, tail in links:
+            if name in made:
+                self.assert_refused(name + tail)
+
+    def test_refuses_a_file_swapped_in_after_the_checks(self):
+        leaf = self.root / "live" / "report.html"
+        real_open = os.open
+        fired = []
+
+        def open_swapping(path, flags, *args, **kwargs):
+            if not fired and os.fspath(path) == os.path.join(os.path.realpath(self.root), "live", "report.html"):
+                fired.append(True)
+                swapped = self.base / "swapped.html"
+                swapped.write_bytes(self.SECRET)
+                os.replace(swapped, leaf)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(ringer.os, "open", side_effect=open_swapping):
+            self.assert_refused("live/report.html")
+        self.assertEqual(fired, [True])
+
+
 class ArtifactDescriptorTests(unittest.TestCase):
+    # The fallback opens only the leaf, by its full path; its swap test is in ArtifactResolvedFallbackTests.
+    @unittest.skipUnless(ringer.NOFOLLOW_OPENS, "replaces entries opened through dir_fd")
     def test_replacement_between_lstat_and_open_is_rejected(self):
         for replace_parent in (False, True):
             with self.subTest(replace_parent=replace_parent), tempfile.TemporaryDirectory() as temp:
@@ -272,7 +383,8 @@ class ArtifactDescriptorTests(unittest.TestCase):
             root = Path(temp)
             (root / "live").mkdir()
             (root / "live" / "report.html").write_bytes(b"original")
-            os.mkfifo(root / "live" / "pipe.html")
+            if hasattr(os, "mkfifo"):  # Windows has no FIFOs; pipe.html is then just missing
+                os.mkfifo(root / "live" / "pipe.html")
             for relative in ["missing.html", "live", "live/pipe.html", "live/./report.html",
                              "live//report.html", "live/../live/report.html", "live/%00.html"]:
                 with self.subTest(relative=relative):
