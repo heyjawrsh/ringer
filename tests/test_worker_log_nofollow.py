@@ -251,13 +251,21 @@ class WorkerLogNoFollowTests(unittest.TestCase):
     def test_helper_flags_and_descriptor_checks(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "worker.log"
-            fd = ringer.open_worker_log(path)
+            previous_umask = os.umask(0o022)
+            try:
+                fd = ringer.open_worker_log(path)
+                old_style = path.with_name("old-style.log")
+                old_style.open("a").close()
+            finally:
+                os.umask(previous_umask)
             try:
                 flags = fcntl.fcntl(fd, fcntl.F_GETFL)
                 self.assertTrue(flags & os.O_APPEND)
                 self.assertFalse(flags & os.O_NONBLOCK)
                 self.assertTrue(fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC)
-                self.assertEqual(stat.S_IMODE(os.fstat(fd).st_mode), 0o600)
+                # Same mode as the Path.open("a") the log used to be created with.
+                self.assertEqual(stat.S_IMODE(os.fstat(fd).st_mode),
+                                 stat.S_IMODE(old_style.stat().st_mode))
             finally:
                 os.close(fd)
             ringer.append_worker_log(path, "héllo\n")

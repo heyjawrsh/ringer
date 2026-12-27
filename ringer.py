@@ -9866,7 +9866,9 @@ WORKER_LOG_OPEN_FLAGS = (
 def open_worker_log(path: Path) -> int:
     fd = None
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | WORKER_LOG_OPEN_FLAGS, 0o600)
+        # 0o666 under the umask is the mode Path.open("a") gave worker logs
+        # before, so setups that read logs from another account keep working.
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | WORKER_LOG_OPEN_FLAGS, 0o666)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise WorkerLogRefused("not a regular file")
