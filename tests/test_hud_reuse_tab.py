@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import ringer  # noqa: E402
+from tests.test_hud_origin import isolate_home  # noqa: E402
 from tests.test_hud_single_tab import config as hud_config  # noqa: E402
 
 
@@ -37,8 +38,8 @@ class HudReuseTabTests(unittest.TestCase):
         self.config = hud_config(self.root)
         self.output = io.StringIO()
         # These tests fake the spawn, so they lift the switch the test runner sets.
-        # The token lookups read hud-token-<port> under a throwaway ringer home, never the real one.
-        lifted = mock.patch.dict(os.environ, {"RINGER_NO_HUD": "", "RINGER_HOME": str(self.root / "ringer-home")})
+        isolate_home(self, self.root)
+        lifted = mock.patch.dict(os.environ, {"RINGER_NO_HUD": ""})
         lifted.start()
         self.addCleanup(lifted.stop)
         for name, value in (("hud_is_alive", True), ("hud_is_healthy", True)):
@@ -157,9 +158,7 @@ class HudViewerLookupTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=ROOT)
         self.addCleanup(temp.cleanup)
         self.state_dir = Path(temp.name)
-        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.state_dir)})
-        home.start()
-        self.addCleanup(home.stop)
+        isolate_home(self, self.state_dir)
 
     def test_lookup_uses_viewer_endpoint_and_short_timeout(self) -> None:
         for value, expected in ((3.0, 3.0), (None, None), (True, None), ("3", None)):
@@ -172,6 +171,7 @@ class HudViewerLookupTests(unittest.TestCase):
                 self.assertEqual({"timeout": 1}, lookup.call_args.kwargs)
 
     def test_lookup_sends_the_token_written_for_that_port(self) -> None:
+        ringer.hud_token_path(8701).parent.mkdir()
         ringer.write_private_file(ringer.hud_token_path(8701), "secret-token\n")
         response = io.BytesIO(json.dumps({"seconds_since_viewer": 1.0}).encode())
         with mock.patch.object(ringer.urllib.request, "urlopen", return_value=response) as lookup:
@@ -189,7 +189,8 @@ class HudViewerLookupTests(unittest.TestCase):
 
 class HudViewerServerTests(unittest.TestCase):
     def test_viewer_status_before_and_after_ping(self) -> None:
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp, mock.patch.dict(os.environ, {"RINGER_HOME": temp}):
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            isolate_home(self, Path(temp))
             server = ringer.PersistentHudServer(Path(temp), preferred_port=0, open_viewer=False)
             with contextlib.redirect_stdout(io.StringIO()):
                 port = server.start()

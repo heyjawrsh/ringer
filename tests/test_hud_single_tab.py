@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 import ringer  # noqa: E402
 from ringer import AppConfig, ArtifactConfig, EvalConfig, ensure_hud_running  # noqa: E402
+from tests.test_hud_origin import isolate_home  # noqa: E402
 
 
 def config(root: Path) -> AppConfig:
@@ -42,10 +43,10 @@ def config(root: Path) -> AppConfig:
 class HudSingleTabTests(unittest.TestCase):
     def setUp(self) -> None:
         # These tests fake the spawn, so they lift the switch the test runner sets.
-        # The token lookups read hud-token-<port> under a throwaway ringer home, never the real one.
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
-        lifted = mock.patch.dict(os.environ, {"RINGER_NO_HUD": "", "RINGER_HOME": home.name})
+        isolate_home(self, Path(home.name))
+        lifted = mock.patch.dict(os.environ, {"RINGER_NO_HUD": ""})
         lifted.start()
         self.addCleanup(lifted.stop)
 

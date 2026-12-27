@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import ringer  # noqa: E402
-from tests.test_hud_origin import InMemoryServersCase  # noqa: E402
+from tests.test_hud_origin import InMemoryServersCase, isolate_home  # noqa: E402
 from tests.test_hud_single_tab import config as hud_config  # noqa: E402
 
 POSIX = hasattr(os, "getuid")
@@ -253,9 +253,7 @@ class CliSignInTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.state_dir = Path(temp.name)
-        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.state_dir / "ringer-home")})
-        home.start()
-        self.addCleanup(home.stop)
+        isolate_home(self, self.state_dir)
 
     def stub(self, routes):
         handler = type("Routes", (StubHandler,), {"routes": routes})
@@ -310,6 +308,57 @@ class CliSignInTests(unittest.TestCase):
             self.assertEqual(page.stat().st_mode & 0o777, 0o600)
 
 
+class LaunchPageFolderTests(unittest.TestCase):
+    """Where the CLI writes the one-time launch page the browser opens."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        isolate_home(self, self.home)
+
+    def open_on(self, platform, xdg_user_dir):
+        """open_ringside on platform, where `xdg-user-dir DOWNLOAD` prints a path or raises."""
+        if isinstance(xdg_user_dir, BaseException):
+            xdg = mock.patch.object(ringer.subprocess, "run", side_effect=xdg_user_dir)
+        else:
+            xdg = mock.patch.object(ringer.subprocess, "run", return_value=mock.Mock(stdout=f"{xdg_user_dir}\n"))
+        with mock.patch.object(ringer.sys, "platform", platform), xdg as run, \
+                mock.patch.object(ringer, "mint_launch_code", return_value="abc"), \
+                mock.patch.object(ringer, "open_in_browser") as opener:
+            ringer.open_ringside(8799)
+        return Path(opener.call_args.args[0]), run
+
+    def assert_private_launch_page(self, page):
+        self.assertEqual(page.name, "ringside-open-8799.html")
+        self.assertIn('content="0;url=http://127.0.0.1:8799/#launch=abc"', page.read_text())
+        if POSIX:
+            self.assertEqual(page.stat().st_mode & 0o777, 0o600)
+
+    def test_on_linux_the_page_goes_to_the_download_folder_a_snap_browser_can_read(self):
+        named = self.home / "Descargas"
+        named.mkdir()
+        (self.home / "Downloads").mkdir()
+        for xdg_user_dir, folder in ((named, named), (FileNotFoundError(), self.home / "Downloads")):
+            with self.subTest(xdg_user_dir=xdg_user_dir):
+                page, _run = self.open_on("linux", xdg_user_dir)
+                self.assertEqual(page.parent, folder)
+                self.assert_private_launch_page(page)
+
+    def test_without_a_download_folder_or_off_linux_the_page_stays_in_the_ringer_home(self):
+        ringer_home = self.home / "ringer-home"
+        # xdg-user-dir prints the home folder itself when no download folder is set.
+        page, _run = self.open_on("linux", self.home)
+        self.assertEqual(page.parent, ringer_home)
+        self.assert_private_launch_page(page)
+        (self.home / "Downloads").mkdir()
+        for platform in ("darwin", "win32"):
+            with self.subTest(platform=platform):
+                page, run = self.open_on(platform, self.home / "Downloads")
+                self.assertEqual(page.parent, ringer_home)
+                run.assert_not_called()
+
+
 class TerminalOutput(io.StringIO):
     def isatty(self):
         return True
@@ -341,9 +390,7 @@ class PortKeyedTokenTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.root / "ringer-home")})
-        home.start()
-        self.addCleanup(home.stop)
+        isolate_home(self, self.root)
         opener = mock.patch.object(ringer, "open_in_browser")
         self.opener = opener.start()
         self.addCleanup(opener.stop)

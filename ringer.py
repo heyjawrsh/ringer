@@ -11207,9 +11207,33 @@ def launch_link(url: str, code: str) -> str:
     return f"{url}/#launch={code}"
 
 
+def launch_page_dir() -> Path:
+    """Where a launch page goes: a folder the default browser can read a file from.
+
+    The page is written 0600, so the folder only has to let the browser in. Snap and
+    Flatpak browsers, Ubuntu's default Firefox among them, cannot read hidden folders
+    such as ~/.ringer, but both can read the download folder, so Linux uses that when
+    it exists. Passing the one-time URL to xdg-open instead would put the code in a
+    process list any local account can read before the tab redeems it.
+    """
+    if sys.platform.startswith("linux"):
+        home = Path.home()
+        try:
+            named = subprocess.run(
+                ["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True, timeout=2, check=False
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            named = ""  # No xdg-user-dirs; try the usual name.
+        # xdg-user-dir prints the home folder itself when no download folder is set.
+        for candidate in ([Path(named)] if named else []) + [home / "Downloads"]:
+            if candidate != home and candidate.is_dir():
+                return candidate
+    return ringer_home()
+
+
 def launch_page_path(port: int) -> Path:
-    """The launch page for the server on port, beside its token file."""
-    return ringer_home() / f"ringside-open-{port}.html"
+    """The launch page for the server on port."""
+    return launch_page_dir() / f"ringside-open-{port}.html"
 
 
 def open_launch_page(port: int, link: str) -> None:

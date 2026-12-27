@@ -14,6 +14,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ringer
 
 
+def isolate_home(case, root):
+    """Point the ringer home (token files) and the user's home (Linux launch pages) at root."""
+    patcher = mock.patch.dict(os.environ, {
+        "RINGER_HOME": str(root / "ringer-home"), "HOME": str(root), "USERPROFILE": str(root),
+    })
+    patcher.start()
+    case.addCleanup(patcher.stop)
+
+
 class InMemoryServersCase(unittest.TestCase):
     """Both local servers, with the real nested Handler classes and no socket."""
 
@@ -21,10 +30,7 @@ class InMemoryServersCase(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        # Server start writes hud-token-<port> under the ringer home; keep it out of the real one.
-        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.root / "ringer-home")})
-        home.start()
-        self.addCleanup(home.stop)
+        isolate_home(self, self.root)
         state = self.root / "runs" / "run.json"
         state.parent.mkdir()
         state.write_text(json.dumps({"run_name": "private-run", "tasks": []}))

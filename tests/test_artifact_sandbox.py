@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import ringer  # noqa: E402
-from tests.test_hud_origin import InMemoryServersCase  # noqa: E402
+from tests.test_hud_origin import InMemoryServersCase, isolate_home  # noqa: E402
 
 # Both UIs show worker HTML inline with this sandbox: same origin for styles and
 # images, popups for links, and no scripts.
@@ -37,9 +37,7 @@ class ArtifactSandboxTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
-        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.base / "ringer-home")})
-        home.start()
-        self.addCleanup(home.stop)
+        isolate_home(self, self.base)
         state = self.base / "state"
         (state / "runs").mkdir(parents=True)
         (state / "runs" / "run-id.json").write_text("{}", encoding="utf-8")
