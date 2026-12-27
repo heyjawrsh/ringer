@@ -2372,7 +2372,7 @@
       const port = dashboardPort(run);
       if (!run || run.state !== "live" || !port) return "";
       const runName = sanitizeArtifactName(run.run_name || artifact?.name || "artifact");
-      return `http://127.0.0.1:${port}/artifacts/live/${encodeURIComponent(runName)}.html`;
+      return new URL(`/artifacts/live/${encodeURIComponent(runName)}.html`, window.location.origin).href;
     }
 
     function artifactVersionLabel(version) {

@@ -852,6 +852,7 @@
       const base = bridge ? await bridge.serverURL : "";
       const response = await fetch(
         `${base}/api/open-folder?artifact=${encodeURIComponent(a.name)}&run=${encodeURIComponent(v?.run_id || a.current_run_id || "")}`,
+        { method: "POST" },
       );
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       $("library-error").hidden = true;

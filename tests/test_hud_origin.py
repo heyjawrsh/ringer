@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Exercise real HUD parsing/dispatch with raw HTTP over in-memory streams."""
+
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ringer
+
+
+class HudOriginTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        state = self.root / "runs" / "run.json"
+        state.parent.mkdir()
+        state.write_text(json.dumps({"run_name": "private-run", "tasks": []}))
+        self.deliverables = self.root / "artifacts" / "deliverables"
+        self.deliverables.mkdir(parents=True)
+        (self.root / "artifacts" / "page.html").write_text("private-artifact")
+        self.servers = [
+            (ringer.PersistentHudServer(self.root, preferred_port=0, open_viewer=False), "/api/runs"),
+            (ringer.Dashboard(state, preferred_port=0, open_viewer=False), "/state.json"),
+        ]
+        # Capture the real nested Handler classes without requiring a listening
+        # socket. Only the transport is mocked; HTTP parsing and routing run.
+        for index, (server, _) in enumerate(self.servers):
+            def transport(address, handler):
+                return mock.Mock(server_address=(address[0], 8700 + index), RequestHandlerClass=handler)
+
+            with mock.patch.object(ringer, "ReusableThreadingHTTPServer", side_effect=transport), \
+                    mock.patch.object(ringer, "ThreadingHTTPServer", side_effect=transport), \
+                    mock.patch("builtins.print"):
+                server.start()
+            self.addCleanup(server.stop)
+
+    def request(self, server, method, target, headers):
+        lines = [f"{method} {target} HTTP/1.1"]
+        lines.extend(f"{key}: {value}" for key, value in headers)
+        lines.extend(["Connection: close", "Content-Length: 0", "", ""])
+        output = io.BytesIO()
+        connection = mock.Mock()
+        connection.makefile.return_value = io.BytesIO("\r\n".join(lines).encode("ascii"))
+        connection.sendall.side_effect = output.write
+        server.httpd.RequestHandlerClass(connection, ("127.0.0.1", 12345), server.httpd)
+        head, _, body = output.getvalue().partition(b"\r\n\r\n")
+        return int(head.split()[1]), body
+
+    def assert_refused(self, server, method, target, headers, status=403):
+        actual, body = self.request(server, method, target, headers)
+        self.assertEqual(actual, status)
+        if status == 403 and method != "HEAD":
+            self.assertEqual(body, b"forbidden")
+        self.assertNotIn(b"private-run", body)
+        self.assertNotIn(b"private-artifact", body)
+
+    def test_browser_requests_and_root_navigation(self):
+        for server, data in self.servers:
+            for name in ("localhost", "127.0.0.1", "LOCALHOST"):
+                host = f"{name}:{server.port}"
+                headers = [("Host", host)]
+                for path in ("/", data, "/artifacts/page.html"):
+                    for extra in ([], [("Sec-Fetch-Site", "same-origin")],
+                                  [("Origin", f"http://{host.lower()}"), ("Sec-Fetch-Site", "none")]):
+                        with self.subTest(server=type(server).__name__, host=host, path=path, extra=extra):
+                            status, body = self.request(server, "GET", path, headers + extra)
+                            self.assertEqual(status, 200)
+                            if path == data:
+                                self.assertIn(b"private-run", body)
+                self.assertEqual(self.request(server, "GET", "/", headers + [
+                    ("Origin", "http://evil.example"), ("Sec-Fetch-Site", "cross-site")])[0], 200)
+
+    def test_host_validation_and_duplicate_headers_before_dispatch(self):
+        for server, data in self.servers:
+            host = f"localhost:{server.port}"
+            bad = [[], [("Host", host)] * 2,
+                   [("Host", host), ("Origin", "http://" + host), ("Origin", "http://" + host)],
+                   [("Host", host), ("Sec-Fetch-Site", "none"), ("Sec-Fetch-Site", "none")]]
+            bad.extend([("Host", value)] for value in (
+                f"evil.example:{server.port}", f"[::1]:{server.port}", f"localhost.:{server.port}",
+                f"user@localhost:{server.port}", "localhost", "127.0.0.1", f"localhost:0{server.port}",
+                f"localhost:{server.port + 1}", f"127.1:{server.port}"))
+            for headers in bad:
+                for method in ("GET", "HEAD", "POST", "OPTIONS", "PUT", "PATCH", "TRACE", "CONNECT"):
+                    for path in ("/", data):
+                        with self.subTest(headers=headers, method=method, path=path):
+                            self.assert_refused(server, method, path, headers)
+
+    def test_non_origin_targets_never_reach_routes(self):
+        for server, data in self.servers:
+            headers = [("Host", f"localhost:{server.port}")]
+            for target in (f"http://localhost:{server.port}{data}", f"localhost:{server.port}",
+                           "/" + data, "//" + data, "//evil.example" + data, "*", data[1:], "http:" + data):
+                for method in ("GET", "POST", "OPTIONS", "CONNECT"):
+                    with self.subTest(target=target, method=method):
+                        self.assert_refused(server, method, target, headers, 400)
+
+    def test_data_route_origin_and_fetch_site_checks_apply_to_every_method(self):
+        for server, data in self.servers:
+            host = f"localhost:{server.port}"
+            paths = [data, "/artifacts/page.html", "/logs/missing", "/api-extra"]
+            if isinstance(server, ringer.Dashboard):
+                paths.append("/missing")
+            for extra in ([("Origin", origin)] for origin in (
+                    "null", "", "http://evil.example", f"http://127.0.0.1:{server.port}",
+                    "https://" + host, "http://" + host + "/", "http://LOCALHOST:" + str(server.port))):
+                for path in paths:
+                    for method in ("GET", "HEAD", "POST", "OPTIONS", "PATCH", "TRACE", "CONNECT"):
+                        with self.subTest(path=path, method=method, extra=extra):
+                            self.assert_refused(server, method, path, [("Host", host)] + extra)
+            for value in ("cross-site", "same-site", "", "SAME-ORIGIN", "bogus"):
+                self.assert_refused(server, "GET", data, [("Host", host), ("Sec-Fetch-Site", value)])
+            for method in ("HEAD", "OPTIONS", "PUT", "DELETE", "PATCH", "TRACE", "CONNECT"):
+                self.assertEqual(self.request(server, method, data, [("Host", host)])[0], 501)
+
+    def test_native_webview_origins_keep_reading_data_routes(self):
+        for server, data in self.servers:
+            host = f"127.0.0.1:{server.port}"
+            for origin in sorted(ringer.HUD_NATIVE_ORIGINS):
+                with self.subTest(server=type(server).__name__, origin=origin):
+                    status, body = self.request(server, "GET", data, [
+                        ("Host", host), ("Origin", origin), ("Sec-Fetch-Site", "cross-site")])
+                    self.assertEqual(status, 200)
+                    self.assertIn(b"private-run", body)
+            self.assert_refused(server, "GET", data, [("Host", f"evil.example:{server.port}"),
+                                                      ("Origin", "tauri://localhost")])
+
+    def test_open_folder_requires_same_origin_post_and_keeps_folder_rules(self):
+        server = self.servers[0][0]
+        target = "/api/open-folder?artifact=private-run&run=run"
+        run_dir = self.deliverables / "run"
+        run_dir.mkdir()
+        with mock.patch.object(ringer.sys, "platform", "darwin"), mock.patch.object(ringer.subprocess, "Popen") as popen:
+            for name in ("localhost", "127.0.0.1", "LOCALHOST"):
+                host = f"{name}:{server.port}"
+                own = [("Host", host), ("Origin", "http://" + host.lower())]
+                for extra in ([], [("Sec-Fetch-Site", "same-origin")], [("Origin", "null")]):
+                    self.assert_refused(server, "POST", target, [("Host", host)] + extra)
+                self.assert_refused(server, "GET", target, own, 405)
+                for bad in ("http://" + host + target, "/" + target):
+                    self.assert_refused(server, "POST", bad, own, 400)
+                popen.assert_not_called()
+                for query, folder in ((target, run_dir), ("/api/open-folder", self.deliverables),
+                                      ("/api/open-folder?run=missing", self.root / "artifacts")):
+                    self.assertEqual(self.request(server, "POST", query, own)[0], 204)
+                    popen.assert_called_once_with(["open", str(folder.resolve())],
+                                                 stdout=ringer.subprocess.DEVNULL, stderr=ringer.subprocess.DEVNULL)
+                    popen.reset_mock()
+            dashboard = self.servers[1][0]
+            host = f"localhost:{dashboard.port}"
+            self.assertEqual(self.request(dashboard, "POST", target,
+                                          [("Host", host), ("Origin", "http://" + host)])[0], 501)
+            popen.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

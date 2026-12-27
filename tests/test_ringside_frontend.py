@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,10 +35,15 @@ class RingsideFrontendTests(unittest.TestCase):
             with urlopen(self.base+path, timeout=5) as response:
                 self.assertTrue(response.headers["Content-Type"].startswith(content_type))
                 self.assertGreater(len(response.read()), 20)
-        for origin, permitted in [("tauri://localhost",True),("https://tauri.localhost",True),("https://untrusted.example",False)]:
-            with urlopen(Request(self.base+"/api/runs", headers={"Origin":origin}), timeout=5) as response:
-                self.assertEqual(origin if permitted else None, response.headers.get("Access-Control-Allow-Origin"))
+        for origin in ("tauri://localhost", "https://tauri.localhost"):
+            with urlopen(Request(self.base+"/api/runs", headers={"Origin":origin, "Sec-Fetch-Site":"cross-site"}), timeout=5) as response:
+                self.assertEqual(origin, response.headers.get("Access-Control-Allow-Origin"))
                 self.assertEqual([], json.loads(response.read())["runs"])
+        with self.assertRaises(HTTPError) as refused:
+            urlopen(Request(self.base+"/api/runs", headers={"Origin":"https://untrusted.example"}), timeout=5)
+        self.assertEqual(403, refused.exception.code)
+        self.assertIsNone(refused.exception.headers.get("Access-Control-Allow-Origin"))
+        refused.exception.close()
         with self.assertRaises(Exception):
             urlopen(self.base+"/assets/../../ringer.py", timeout=5)
 
@@ -45,7 +51,7 @@ class RingsideFrontendTests(unittest.TestCase):
         directory = self.root / "artifacts" / "deliverables" / "saved-run"
         directory.mkdir(parents=True)
         with patch.object(ringer.sys,"platform","darwin"), patch.object(ringer.subprocess,"Popen") as popen:
-            with urlopen(Request(self.base+"/api/open-folder?artifact=Release&run=saved-run", headers={"Origin":"tauri://localhost"}), timeout=5) as response:
+            with urlopen(Request(self.base+"/api/open-folder?artifact=Release&run=saved-run", headers={"Origin":"tauri://localhost"}, method="POST"), timeout=5) as response:
                 self.assertEqual(204,response.status)
                 self.assertEqual("tauri://localhost",response.headers.get("Access-Control-Allow-Origin"))
             self.assertEqual(["open",str(directory.resolve())],popen.call_args.args[0])

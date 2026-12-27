@@ -5434,6 +5434,10 @@ def read_ringside_html() -> str:
 """
 
 
+# Origins of the Ringside Tauri webview (macOS/Linux, then Windows), which reads the HUD cross-origin.
+HUD_NATIVE_ORIGINS = frozenset({"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"})
+
+
 def send_response_body(
     handler: BaseHTTPRequestHandler,
     status: HTTPStatus,
@@ -5446,7 +5450,7 @@ def send_response_body(
     handler.send_header("Content-Type", content_type)
     # The native webview reads only this local HUD. Never expose it to arbitrary sites.
     origin = handler.headers.get("Origin", "")
-    if origin in {"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"}:
+    if origin in HUD_NATIVE_ORIGINS:
         handler.send_header("Access-Control-Allow-Origin", origin)
         handler.send_header("Vary", "Origin")
     if no_store:
@@ -5586,6 +5590,35 @@ def serve_artifact_path(handler: BaseHTTPRequestHandler, artifact_root: Path, pa
     return True
 
 
+def hud_request_refusal(handler, port):
+    """Validate the original target and browser headers before method dispatch."""
+    # BaseHTTPRequestHandler collapses leading // in self.path. Inspect the
+    # request line so network-path targets cannot become trusted local routes.
+    target = handler.requestline.split()[1]
+    if not target.startswith("/") or target.startswith("//"):
+        return HTTPStatus.BAD_REQUEST
+    handler.hud_target = urllib.parse.urlparse(target)
+    hosts = handler.headers.get_all("Host", [])
+    origins = handler.headers.get_all("Origin", [])
+    sites = handler.headers.get_all("Sec-Fetch-Site", [])
+    if len(hosts) != 1 or len(origins) > 1 or len(sites) > 1:
+        return HTTPStatus.FORBIDDEN
+    host = hosts[0]
+    if host.lower() == f"localhost:{port}":
+        host = f"localhost:{port}"
+    if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+        return HTTPStatus.FORBIDDEN
+    path = handler.hud_target.path
+    data_route = path != "/" if handler.hud_all_paths else path.startswith(("/api", "/logs", "/artifacts"))
+    # The native webview is a cross-site caller by design; a web page cannot send its Origin.
+    if data_route and not (origins and origins[0] in HUD_NATIVE_ORIGINS):
+        if origins and origins[0] != f"http://{host}":
+            return HTTPStatus.FORBIDDEN
+        if sites and sites[0] not in ("same-origin", "none"):
+            return HTTPStatus.FORBIDDEN
+    return None
+
+
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
@@ -5618,8 +5651,26 @@ class PersistentHudServer:
         server_ref = self
 
         class Handler(BaseHTTPRequestHandler):
+            hud_all_paths = False
+
+            def parse_request(self) -> bool:
+                if not super().parse_request():
+                    return False
+                refusal = hud_request_refusal(self, self.server.server_address[1])
+                if refusal is None:
+                    return True
+                self.close_connection = True
+                body = b"forbidden" if refusal == HTTPStatus.FORBIDDEN else b"bad request"
+                self.send_response(refusal)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+                return False
+
             def do_GET(self) -> None:  # noqa: N802
-                path = urllib.parse.urlparse(self.path).path
+                path = self.hud_target.path
                 if path == "/api/viewer-ping":
                     server_ref.last_viewer_ping = time.monotonic()
                     self.send_response(HTTPStatus.NO_CONTENT)
@@ -5687,28 +5738,7 @@ class PersistentHudServer:
                     send_json_response(self, payload)
                     return
                 if path == "/api/open-folder":
-                    query = urllib.parse.urlparse(self.path).query
-                    params = urllib.parse.parse_qs(query)
-                    name = (params.get("artifact") or [""])[0]
-                    run_id = (params.get("run") or [""])[0]
-                    artifact_root_dir = (state_dir / "artifacts").resolve()
-                    target = artifact_root_dir / "deliverables"
-                    if run_id:
-                        target = target / sanitize_artifact_name(run_id)
-                    if not target.exists():
-                        target = artifact_root_dir
-                    try:
-                        resolved = target.resolve()
-                        if resolved != artifact_root_dir and artifact_root_dir not in resolved.parents:
-                            self.send_error(HTTPStatus.NOT_FOUND)
-                            return
-                        if sys.platform == "darwin":
-                            subprocess.Popen(["open", str(resolved)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                            send_response_body(self, HTTPStatus.NO_CONTENT, b"", content_type="text/plain; charset=utf-8", no_store=True)
-                        else:
-                            self.send_error(HTTPStatus.NOT_IMPLEMENTED)
-                    except Exception:
-                        self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR)
+                    self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
                     return
                 if path == "/api/library":
                     # A run that died without cleanup must not sit "live"
@@ -5746,6 +5776,37 @@ class PersistentHudServer:
                     )
                     return
                 self.send_error(HTTPStatus.NOT_FOUND)
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.hud_target.path != "/api/open-folder":
+                    self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+                    return
+                if self.headers.get("Origin") is None:
+                    send_response_body(self, HTTPStatus.FORBIDDEN, b"forbidden", content_type="text/plain; charset=utf-8")
+                    return
+                query = self.hud_target.query
+                params = urllib.parse.parse_qs(query)
+                name = (params.get("artifact") or [""])[0]
+                run_id = (params.get("run") or [""])[0]
+                artifact_root_dir = (state_dir / "artifacts").resolve()
+                target = artifact_root_dir / "deliverables"
+                if run_id:
+                    target = target / sanitize_artifact_name(run_id)
+                if not target.exists():
+                    target = artifact_root_dir
+                try:
+                    resolved = target.resolve()
+                    if resolved != artifact_root_dir and artifact_root_dir not in resolved.parents:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    if sys.platform == "darwin":
+                        subprocess.Popen(["open", str(resolved)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        send_response_body(self, HTTPStatus.NO_CONTENT, b"", content_type="text/plain; charset=utf-8", no_store=True)
+                    else:
+                        self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+                except Exception:
+                    self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
 
             def log_message(self, _format: str, *_args: Any) -> None:
                 return
@@ -5801,8 +5862,26 @@ class Dashboard:
         artifact_root = state_path.parent.parent / "artifacts"
 
         class Handler(BaseHTTPRequestHandler):
+            hud_all_paths = True
+
+            def parse_request(self) -> bool:
+                if not super().parse_request():
+                    return False
+                refusal = hud_request_refusal(self, self.server.server_address[1])
+                if refusal is None:
+                    return True
+                self.close_connection = True
+                body = b"forbidden" if refusal == HTTPStatus.FORBIDDEN else b"bad request"
+                self.send_response(refusal)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+                return False
+
             def do_GET(self) -> None:  # noqa: N802
-                path = urllib.parse.urlparse(self.path).path
+                path = self.hud_target.path
                 if path == "/":
                     body = read_dashboard_html().encode("utf-8")
                     send_response_body(
