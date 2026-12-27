@@ -6207,8 +6207,7 @@ class PersistentHudServer:
         if not keep_token and read_hud_token(self.port) == self.access.token:
             with contextlib.suppress(OSError):
                 hud_token_path(self.port).unlink()
-        with contextlib.suppress(OSError):
-            launch_page_path(self.port).unlink()
+        remove_launch_pages(self.port)
 
 
 class Dashboard:
@@ -6336,8 +6335,7 @@ class Dashboard:
         if self.thread is not None:
             self.thread.join(timeout=2)
         if self.port is not None:
-            with contextlib.suppress(OSError):
-                launch_page_path(self.port).unlink()
+            remove_launch_pages(self.port)
 
 
 class EvalLogger:
@@ -11221,7 +11219,8 @@ def launch_link(url: str, code: str) -> str:
 def launch_page_dir() -> Path:
     """Where a launch page goes: a folder the default browser can read a file from.
 
-    The page is written 0600, so the folder only has to let the browser in. Snap and
+    The page is written 0600, so the folder only has to let the browser in; where the
+    folder cannot keep that mode, write_launch_page moves the page to the ringer home. Snap and
     Flatpak browsers, Ubuntu's default Firefox among them, cannot read hidden folders
     such as ~/.ringer, but both can read the download folder, so Linux uses that when
     it exists. Passing the one-time URL to xdg-open instead would put the code in a
@@ -11242,14 +11241,59 @@ def launch_page_dir() -> Path:
     return ringer_home()
 
 
+def launch_page_name(port: int) -> str:
+    return f"ringside-open-{port}.html"
+
+
 def launch_page_path(port: int) -> Path:
     """The launch page for the server on port."""
-    return launch_page_dir() / f"ringside-open-{port}.html"
+    return launch_page_dir() / launch_page_name(port)
+
+
+def remove_launch_pages(port: int) -> None:
+    """Remove the launch page for port from both folders write_launch_page may have used."""
+    for folder in {launch_page_dir(), ringer_home()}:
+        with contextlib.suppress(OSError):
+            (folder / launch_page_name(port)).unlink()
+
+
+def file_is_private(path: Path) -> bool:
+    """Whether path, as written, is a regular file only this account can read.
+
+    Measured on the file, not assumed from the mode it was created with: a WSL /mnt/c
+    drive reports every file as 0777 whatever mode was asked for.
+    """
+    info = os.lstat(path)
+    if not hasattr(os, "getuid"):
+        # Windows modes and uids say nothing about who can read a file; ACLs do.
+        return stat.S_ISREG(info.st_mode)
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
+
+
+def write_launch_page(port: int, text: str) -> Path:
+    """Write the launch page where the browser can read it, falling back to the ringer home
+    when that folder cannot keep it private; returns the page written."""
+    page = launch_page_path(port)
+    page.parent.mkdir(parents=True, exist_ok=True)
+    write_private_file(page, text)
+    fallback = ringer_home() / page.name
+    if page == fallback or file_is_private(page):
+        return page
+    # A download folder linked into /mnt/c, say: any local account could read the code there.
+    page.unlink()
+    print(
+        f"Ringside: {page.parent} cannot keep the launch page private, so it is in {fallback.parent} instead. "
+        "A snap or Flatpak browser cannot open it there; use the printed link.",
+        file=sys.stderr,
+        flush=True,
+    )
+    fallback.parent.mkdir(parents=True, exist_ok=True)
+    write_private_file(fallback, text)
+    return fallback
 
 
 def open_launch_page(port: int, link: str) -> None:
     """Open a one-time link through a private file, so the code never shows in a process list."""
-    page = launch_page_path(port)
     href = html_escape(link, quote=True)
     script_link = json.dumps(link).replace("<", "\\u003c")
     text = (
@@ -11259,10 +11303,10 @@ def open_launch_page(port: int, link: str) -> None:
         f'<p><a href="{href}">Open Ringside</a></p>\n'
     )
     try:
-        page.parent.mkdir(parents=True, exist_ok=True)
-        write_private_file(page, text)
+        page = write_launch_page(port, text)
     except OSError as exc:
-        print(f"Ringside could not write {page} ({exc}); open the printed link instead.", file=sys.stderr, flush=True)
+        print(f"Ringside could not write its launch page ({exc}); open the printed link instead.",
+              file=sys.stderr, flush=True)
         return
     # A path, not a file:// URI: wslview and Firefox both handle a plain path.
     open_in_browser(str(page))
@@ -11487,20 +11531,31 @@ def run_persistent_hud(
     repo_dir = Path(__file__).resolve().parent
     running_head = current_repo_head(repo_dir)
     server.update_status = self_update_dashboard_status(config.state_dir, repo_dir)
-    server.start()
-    start_hud_update_maintenance(
-        config,
-        server,
-        recorded_running_head=running_head,
-        repo_dir=repo_dir,
-    )
+
+    def stop_like_ctrl_c(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    # The HUD `run` starts is detached, so no Ctrl-C reaches it: kill, logout and shutdown send
+    # SIGTERM. Stop through the same cleanup, or its token file and launch page outlive it.
+    # Only the main thread may set a handler.
+    handles_sigterm = threading.current_thread() is threading.main_thread()
+    previous_sigterm = signal.signal(signal.SIGTERM, stop_like_ctrl_c) if handles_sigterm else None
     try:
+        server.start()
+        start_hud_update_maintenance(
+            config,
+            server,
+            recorded_running_head=running_head,
+            repo_dir=repo_dir,
+        )
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:
         print("\nRingside stopped.")
         return 0
     finally:
+        if handles_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         server.stop()
 
 

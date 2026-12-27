@@ -5,9 +5,13 @@ import contextlib
 import io
 import json
 import os
+import signal
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -395,6 +399,91 @@ class LaunchPageFolderTests(unittest.TestCase):
                 page, run = self.open_on(platform, self.home / "Downloads")
                 self.assertEqual(page.parent, ringer_home)
                 run.assert_not_called()
+
+    @unittest.skipUnless(POSIX, "file modes are POSIX-only")
+    def test_a_download_folder_that_cannot_keep_the_page_private_is_left_no_launch_code(self):
+        downloads = self.home / "Downloads"
+        downloads.mkdir()
+        write_private_file = ringer.write_private_file
+
+        def write_on_windows_drive(path, text):
+            # A download folder linked into WSL's /mnt/c: the file reads back 0777 whatever was asked.
+            write_private_file(path, text)
+            if path.parent == downloads:
+                os.chmod(path, 0o777)
+
+        stderr = io.StringIO()
+        with mock.patch.object(ringer, "write_private_file", side_effect=write_on_windows_drive), \
+                contextlib.redirect_stderr(stderr):
+            page, _run = self.open_on("linux", FileNotFoundError())
+        self.assertEqual(page.parent, self.home / "ringer-home")
+        self.assert_private_launch_page(page)
+        self.assertEqual(list(downloads.iterdir()), [])
+        self.assertIn("use the printed link", stderr.getvalue())
+
+
+class LaunchPageCleanupTests(InMemoryServersCase):
+    def test_stop_removes_its_launch_page_from_both_folders_and_leaves_other_ports_pages(self):
+        downloads = self.root / "Downloads"
+        downloads.mkdir()
+        ringer_home = self.root / "ringer-home"
+        ringer_home.mkdir(exist_ok=True)
+        with mock.patch.object(ringer.sys, "platform", "linux"), \
+                mock.patch.object(ringer.subprocess, "run", side_effect=FileNotFoundError()):
+            for server, _route in self.servers:
+                with self.subTest(server=type(server).__name__):
+                    own = [folder / ringer.launch_page_name(server.port) for folder in (downloads, ringer_home)]
+                    other = [folder / ringer.launch_page_name(server.port + 10) for folder in (downloads, ringer_home)]
+                    for page in own + other:
+                        page.write_text("launch")
+                    server.stop()
+                    self.assertEqual([page for page in own if page.exists()], [])
+                    self.assertEqual([page for page in other if not page.exists()], [])
+
+
+@unittest.skipUnless(POSIX, "SIGTERM is delivered as a signal only on POSIX")
+class StopOnSigtermTests(unittest.TestCase):
+    def test_sigterm_stops_the_hud_like_ctrl_c_and_removes_only_its_own_files(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        isolate_home(self, root)
+        ringer_home = ringer.ringer_home()
+        ringer_home.mkdir()
+        config_path = root / "config.toml"
+        config_path.write_text(f"state_dir = {json.dumps(str(root / 'state'))}\n")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        # Another HUD's files, on another port: never this HUD's to remove.
+        other = [ringer.hud_token_path(port + 1), ringer_home / ringer.launch_page_name(port + 1)]
+        for path in other:
+            path.write_text("another HUD")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("XDG_")}
+        env.pop("RINGER_CONFIG", None)
+        env["RINGER_NO_SELF_UPDATE"] = "1"
+        log_path = root / "hud.log"
+        with log_path.open("wb") as log:
+            # Detached as `run` starts it, so only a signal can stop it.
+            hud = subprocess.Popen(
+                [sys.executable, str(ROOT / "ringer.py"), "--no-self-update", "--config", str(config_path),
+                 "hud", "--no-open", "--port", str(port)],
+                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, start_new_session=True,
+            )
+        self.addCleanup(lambda: hud.poll() is None and (hud.kill(), hud.wait()))
+        token = ringer.hud_token_path(port)
+        deadline = time.monotonic() + 20
+        while not token.exists() and hud.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(token.exists(), log_path.read_text())
+        # Where `ringer.py hud` writes this HUD's launch page when there is no download folder.
+        page = ringer_home / ringer.launch_page_name(port)
+        page.write_text("launch")
+        os.kill(hud.pid, signal.SIGTERM)
+        self.assertEqual(hud.wait(timeout=20), 0, log_path.read_text())
+        self.assertIn("Ringside stopped.", log_path.read_text())
+        self.assertEqual([path for path in (token, page) if path.exists()], [])
+        self.assertEqual([path for path in other if not path.exists()], [])
 
 
 class TerminalOutput(io.StringIO):
