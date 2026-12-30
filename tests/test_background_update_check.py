@@ -148,7 +148,7 @@ class BackgroundUpdateCheckTests(unittest.TestCase):
 
     def _age_last_check(self) -> None:
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
-        old = datetime.now(timezone.utc) - timedelta(hours=2)
+        old = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
         state[str(self.checkout)]["last_check"] = old.isoformat()
         self.state_path.write_text(json.dumps(state), encoding="utf-8")
 
@@ -197,6 +197,7 @@ class BackgroundUpdateCheckTests(unittest.TestCase):
         self._check_in_background()
         self.assertEqual(old, self._head(), "the background check must only fetch")
         self.assertEqual(1, self._entry()["behind"])
+        self._age_last_check()
         fetched_at = self._entry()["last_check"]
 
         result = self._run()
@@ -207,9 +208,11 @@ class BackgroundUpdateCheckTests(unittest.TestCase):
         )
         self.assertIn("lint: v2 clean", result.stdout)
         self.assertEqual("applied", self._entry()["reason"])
+        self.assertEqual(["start", "end"], self._fetches())
+        # Applying is not a check: the next one is due when it would have been.
         self.assertEqual(fetched_at, self._entry()["last_check"])
         self.assertNotIn("self-update", self._run().stderr)
-        self.assertEqual(["start", "end"], self._fetches())
+        self._wait_for(lambda: len(self._fetches()) == 4, "the next check")
 
     def test_blocked_update_is_announced_once_on_the_next_command(self) -> None:
         old = self._head()
