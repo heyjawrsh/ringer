@@ -6353,6 +6353,28 @@ def render_task_links(
     return " &middot; ".join(links) if links else '<span class="muted">—</span>'
 
 
+def link_folder(path: str, seen: dict[str, tuple[str, bool]]) -> str | None:
+    """The real folder holding path, or None if path is itself a symlink.
+
+    While this stays the same, so does the resolved path. seen lasts for one
+    page, so each folder is resolved and listed once however many rows share it.
+    """
+    folder = os.path.dirname(path)
+    if folder not in seen:
+        try:
+            real = str(Path(folder).resolve())
+        except ValueError:
+            return None
+        try:
+            with os.scandir(real) as listing:
+                has_symlinks = any(item.is_symlink() for item in listing)
+        except OSError:
+            has_symlinks = True
+        seen[folder] = (real, has_symlinks)
+    real, has_symlinks = seen[folder]
+    return None if has_symlinks and os.path.islink(path) else real
+
+
 def render_artifact_index_html(
     entries: list[dict[str, Any]],
     renderer: ArtifactRenderer | None = None,
@@ -6361,10 +6383,13 @@ def render_artifact_index_html(
 ) -> str:
     """Multi-run index: one pane of glass across every run under this state_dir."""
     rows = []
+    seen: dict[str, tuple[str, bool]] = {}
     for entry in entries:
         if "index_row" in entry:
-            rows.append(entry["index_row"])
-            continue
+            row, folders = entry["index_row"]
+            if all(link_folder(path, seen) == folder for path, folder in folders.items()):
+                rows.append(row)
+                continue
         state_label = str(entry.get("state", "live"))
         fail_n = entry.get("fail", 0) or 0
         color = status_color(state_label if state_label in STATUS_COLORS else ("fail" if fail_n else "pass"))
@@ -6374,14 +6399,19 @@ def render_artifact_index_html(
         pass_n = entry.get("pass", 0)
         links: list[str] = []
         artifact_path = entry.get("artifact_path")
-        # A non-HTML report's link depends on whether the report exists, and
+        # A kept row is reused only while its links still resolve the same way.
+        # A non-HTML report's link also depends on whether the report exists, and
         # link_for_source refreshes its wrapper page, so that row is never kept.
+        folders: dict[str, str | None] = {}
         keep_row = True
         if artifact_path:
+            target = str(Path(str(artifact_path)))
+            folders[target] = link_folder(target, seen)
             links.append(f'<a href="{html_escape(file_href(Path(str(artifact_path))))}">live</a>')
         if entry.get("report_ready") and entry.get("report_path"):
             report_path = Path(str(entry["report_path"]))
             keep_row = is_html_artifact(report_path)
+            folders[str(report_path)] = link_folder(str(report_path), seen)
             href = (
                 renderer.link_for_source(
                     report_path,
@@ -6405,8 +6435,8 @@ def render_artifact_index_html(
           <td class="mono">{links_html}</td>
         </tr>"""
         )
-        if keep_row:
-            entry["index_row"] = rows[-1]
+        if keep_row and None not in folders.values():
+            entry["index_row"] = (rows[-1], folders)
     body = "".join(rows) if rows else '<tr><td colspan="6" class="muted">no runs recorded yet</td></tr>'
     return f"""<!doctype html>
 <html lang="en">
