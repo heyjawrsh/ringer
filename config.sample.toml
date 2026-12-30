@@ -28,8 +28,9 @@ port = 8700
 reuse_open_tab = true
 
 [update]
-# Check origin/main before command dispatch and let a long-running HUD check
-# again on this interval. Updates apply only as a clean ff-only move on main.
+# Check origin/main in the background when a command starts, and let a
+# long-running HUD check again on this interval. An update applies at the start
+# of a later command, and only as a clean ff-only move on main.
 # Set auto=false to disable both automatic paths; `./ringer.py self-update`
 # remains available as an explicit check.
 # auto = true

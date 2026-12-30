@@ -1270,6 +1270,7 @@ def _record_self_update_state(
     behind: int,
     reason: str | None = None,
     error: str | None = None,
+    pending: bool = False,
     now: datetime | None = None,
 ) -> None:
     try:
@@ -1279,6 +1280,7 @@ def _record_self_update_state(
             "behind": max(0, int(behind)),
             "reason": reason,
             "error": error,
+            "pending": pending,
         }
         atomic_write_json(path, state)
     except Exception:
@@ -1373,12 +1375,18 @@ def perform_self_update(
     force: bool = False,
     allow_reexec: bool = True,
     warn_blocked: bool = False,
+    fetch: bool = True,
+    apply: bool = True,
     runner: Any = subprocess.run,
     execve: Any = os.execve,
     environ: dict[str, str] | None = None,
     now: datetime | None = None,
 ) -> SelfUpdateResult:
-    """Fetch origin/main and apply only a clean, main-branch fast-forward."""
+    """Fetch origin/main and apply only a clean, main-branch fast-forward.
+
+    With apply=False, record what was found as pending for a later command.
+    With fetch=False, act on the origin/main that an earlier check fetched.
+    """
     repo = (repo_dir or Path(__file__).resolve().parent).resolve()
     script = (script_path or Path(__file__).resolve()).resolve()
     state_path = self_update_state_path(config.state_dir)
@@ -1394,11 +1402,14 @@ def perform_self_update(
         return SelfUpdateResult("throttled")
 
     try:
-        fetched = _run_self_update_git(runner, git_bin, repo, "fetch", "--quiet", "origin", "main")
-        if fetched.returncode != 0:
-            reason = _self_update_error_reason("fetch", fetched)
-            _record_self_update_state(state_path, repo, behind=0, error=reason, now=now)
-            return SelfUpdateResult("error", reason=reason)
+        if fetch:
+            fetched = _run_self_update_git(
+                runner, git_bin, repo, "fetch", "--quiet", "origin", "main"
+            )
+            if fetched.returncode != 0:
+                reason = _self_update_error_reason("fetch", fetched)
+                _record_self_update_state(state_path, repo, behind=0, error=reason, now=now)
+                return SelfUpdateResult("error", reason=reason)
 
         behind_result = _run_self_update_git(
             runner, git_bin, repo, "rev-list", "--count", "HEAD..origin/main"
@@ -1449,6 +1460,11 @@ def perform_self_update(
             tracked_changes=bool(str(status_result.stdout).strip()),
             fast_forward_possible=ancestor_result.returncode == 0,
         )
+        if not apply:
+            _record_self_update_state(
+                state_path, repo, behind=known_behind, reason=reason, pending=True, now=now
+            )
+            return SelfUpdateResult("pending", behind=known_behind, reason=reason)
         if reason is not None:
             _record_self_update_state(
                 state_path, repo, behind=known_behind, reason=reason, now=now
@@ -1513,6 +1529,91 @@ def perform_self_update(
     return SelfUpdateResult("error", behind=known_behind, reason=reason)
 
 
+def spawn_background_update_check(
+    config: AppConfig, *, script_path: Path | None = None, environ: dict[str, str] | None = None
+) -> None:
+    """Fetch in a detached process that holds neither the terminal nor our output."""
+    command = [sys.executable, str((script_path or Path(__file__)).resolve())]
+    if config.path is not None:
+        command.extend(["--config", str(config.path)])
+    process = subprocess.Popen(
+        [*command, "self-update", "--background"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        # `git status` must not take the index lock while the user works.
+        env={**(environ if environ is not None else os.environ), "GIT_OPTIONAL_LOCKS": "0"},
+    )
+    # Reap it, so a long command such as `hud` does not keep a zombie.
+    threading.Thread(target=process.wait, name="ringer-update-check", daemon=True).start()
+
+
+def run_background_update_check(config: AppConfig, argv: list[str]) -> None:
+    perform_self_update(config=config, argv=argv, force=True, apply=False)
+    # A git that timed out can leave its transport helper running. This process
+    # leads its own group, so end whatever is still in it.
+    if os.getpgrp() == os.getpid():
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        os.killpg(os.getpgrp(), signal.SIGTERM)
+
+
+def _self_update_without_waiting(
+    *,
+    config: AppConfig,
+    argv: list[str],
+    repo_dir: Path | None,
+    script_path: Path | None,
+    runner: Any,
+    execve: Any,
+    environ: dict[str, str],
+    now: datetime | None,
+) -> SelfUpdateResult:
+    """Apply or announce what the last check found, then start the next one if due."""
+    repo = (repo_dir or Path(__file__).resolve().parent).resolve()
+    state_path = self_update_state_path(config.state_dir)
+
+    def read_entry() -> dict[str, Any]:
+        entry = _read_self_update_state(state_path).get(str(repo))
+        return entry if isinstance(entry, dict) else {}
+
+    def throttled() -> bool:
+        return _self_update_is_throttled(
+            state_path, repo, config.update.check_interval_s, now=now
+        )
+
+    result = SelfUpdateResult("throttled")
+    if throttled() and not read_entry().get("pending"):
+        return result
+    with exclusive_file_lock(state_path, blocking=False) as locked:
+        if not locked:
+            return result
+        entry = read_entry()
+        if entry.get("pending"):
+            # Keep the time of the fetch, so acting on it does not delay the next one.
+            result = perform_self_update(
+                config=config,
+                argv=argv,
+                repo_dir=repo_dir,
+                script_path=script_path,
+                force=True,
+                warn_blocked=True,
+                fetch=False,
+                runner=runner,
+                execve=execve,
+                environ=environ,
+                now=datetime.fromisoformat(entry["last_check"]),
+            )
+        if result.applied or throttled():
+            return result
+        # Claim the interval before starting, so a slow or failed fetch is not repeated.
+        state = _read_self_update_state(state_path)
+        state[str(repo)] = {**read_entry(), "last_check": _self_update_timestamp(now)}
+        atomic_write_json(state_path, state)
+        spawn_background_update_check(config, script_path=script_path, environ=environ)
+        return SelfUpdateResult("checking") if result.status == "throttled" else result
+
+
 def _config_path_from_argv(argv: list[str]) -> Path | None:
     for index, value in enumerate(argv[1:]):
         if value == "--config" and index + 2 < len(argv):
@@ -1542,6 +1643,7 @@ def maybe_self_update(
     argv: list[str],
     *,
     config: AppConfig | None = None,
+    background: bool = False,
     repo_dir: Path | None = None,
     script_path: Path | None = None,
     runner: Any = subprocess.run,
@@ -1565,6 +1667,23 @@ def maybe_self_update(
         return SelfUpdateResult("skipped", reason="config unavailable")
     if not resolved_config.update.auto:
         return SelfUpdateResult("skipped", reason="disabled by config")
+    repo = (repo_dir or Path(__file__).resolve().parent).resolve()
+    if background and (repo / ".git").exists() and shutil.which("git"):
+        try:
+            return _self_update_without_waiting(
+                config=resolved_config,
+                argv=argv,
+                repo_dir=repo_dir,
+                script_path=script_path,
+                runner=runner,
+                execve=execve,
+                environ=env,
+                now=now,
+            )
+        except Exception:
+            # Without a writable state file there is nowhere to leave a result
+            # for the next command, so check in the foreground.
+            pass
     return perform_self_update(
         config=resolved_config,
         argv=argv,
@@ -15541,6 +15660,7 @@ def build_parser() -> argparse.ArgumentParser:
     update_parser.add_argument(
         "--config", type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS
     )
+    update_parser.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
 
     run_parser = subparsers.add_parser("run", help="run a ringer manifest")
     run_parser.add_argument("manifest", type=Path, help="path to ringer.json")
@@ -15843,7 +15963,7 @@ def main(argv: list[str] | None = None) -> int:
     command_args = invocation_argv[1:]
     is_hud_status = "hud" in command_args and "status" in command_args[command_args.index("hud") + 1 :]
     if not is_hud_status:
-        maybe_self_update(invocation_argv)
+        maybe_self_update(invocation_argv, background=True)
     # The guard is only for this process start. Clearing it lets a restarted,
     # long-running HUD discover a later update during its lifetime.
     os.environ.pop("RINGER_SELF_UPDATED", None)
@@ -15889,6 +16009,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if args.command == "self-update":
             config = AppConfig.load(args.config)
+            if args.background:
+                run_background_update_check(config, invocation_argv)
+                return 0
             result = perform_self_update(
                 config=config,
                 argv=invocation_argv,
