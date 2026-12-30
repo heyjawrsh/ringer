@@ -165,6 +165,15 @@ class BackgroundUpdateCheckTests(unittest.TestCase):
             if str(self.root) in line or line.split(None, 1)[0] in recorded
         ]
 
+    def _children(self) -> set[str]:
+        """Pids of this process's children, zombies included, without the ps itself."""
+        process = subprocess.Popen(
+            ["ps", "-axo", "pid=,ppid="], stdout=subprocess.PIPE, text=True
+        )
+        listing = process.communicate()[0].splitlines()
+        pairs = [line.split() for line in listing]
+        return {pid for pid, ppid in pairs if ppid == str(os.getpid())} - {str(process.pid)}
+
     def _wait_for(self, condition, what: str, timeout: float = 20) -> None:
         deadline = time.monotonic() + timeout
         while not condition():
@@ -299,6 +308,7 @@ class BackgroundUpdateCheckTests(unittest.TestCase):
     def test_long_lived_command_keeps_no_zombie(self) -> None:
         self._set_delay(0)
         config = ringer.AppConfig.load(self.root / "config.toml")
+        before = self._children()  # Other tests in this process may have left some.
         result = ringer.maybe_self_update(
             self.command[1:],
             config=config,
@@ -308,19 +318,10 @@ class BackgroundUpdateCheckTests(unittest.TestCase):
             environ=self.env,
         )
         self.assertEqual("checking", result.status)
+        self.assertTrue(self._children() - before, "the check should be our child")
         self._wait_for(lambda: self._fetches() == ["start", "end"], "the fetch to end")
 
-        def children() -> list[str]:
-            listing = subprocess.run(
-                ["ps", "-axo", "ppid=,stat=,command="], capture_output=True, text=True, check=True
-            ).stdout.splitlines()
-            return [
-                line
-                for line in listing
-                if line.split(None, 1)[0] == str(os.getpid()) and "ps -axo" not in line
-            ]
-
-        self._wait_for(lambda: not children(), "the finished check to be reaped", timeout=5)
+        self._wait_for(lambda: self._children() <= before, "the finished check to be reaped", timeout=5)
 
 
 if __name__ == "__main__":
