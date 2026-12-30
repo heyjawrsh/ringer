@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import codecs
 import contextlib
 import errno
 import fnmatch
@@ -11984,7 +11985,7 @@ class RingerRunner:
                     self.active_processes.pop(proc.pid, None)
                     close_subprocess_transport(proc)
         output_tail = capture.text()
-        tokens = parse_worker_tokens(output_tail, engine)
+        tokens = capture.tokens
         reported_model = parse_reported_model(output_tail, engine.model_report_regex)
         if timed_out:
             append_text(log_path, f"\n[ringer.py] worker timed out after {runtime.task.timeout_s}s\n")
@@ -12013,6 +12014,7 @@ class RingerRunner:
         terminal_state = "normal"
         previous_cr = False
         utf8_pending = 0
+        counter = TokenCounter(capture, token_regex, token_format)
 
         def clean_terminal_bytes(chunk: bytes) -> bytes:
             nonlocal terminal_state, previous_cr, utf8_pending
@@ -12116,14 +12118,7 @@ class RingerRunner:
                 log_fh.flush()
                 capture.extend(chunk)
                 if runtime is not None:
-                    text = capture.text()
-                    tokens = (
-                        parse_opencode_json_tokens(text)
-                        if token_format == "opencode-json"
-                        else None
-                    )
-                    if tokens is None:
-                        tokens = parse_token_count(text, token_regex)
+                    tokens = capture.tokens = counter.feed(chunk)
                     if tokens is not None:
                         with self.lock:
                             runtime.tokens = pre_attempt_tokens + tokens
@@ -12353,6 +12348,8 @@ class RollingBytes:
     def __init__(self, max_bytes: int) -> None:
         self.max_bytes = max_bytes
         self.data = bytearray()
+        # Token count of everything received, not only the bytes still held.
+        self.tokens: int | None = None
 
     def extend(self, chunk: bytes) -> None:
         self.data.extend(chunk)
@@ -12362,6 +12359,117 @@ class RollingBytes:
 
     def text(self) -> str:
         return bytes(self.data).decode("utf-8", errors="replace")
+
+
+class TokenCounter:
+    """Token count of one attempt's output, updated from the new bytes only.
+
+    OpenCode steps add up over the whole attempt. Otherwise the last "tokens used"
+    line wins. A custom token_regex can match across any distance, so it still
+    rescans the rolling window.
+    """
+
+    # Same matches as DEFAULT_TOKEN_REGEX, without its backtracking on long blanks.
+    USED = re.compile(r"tokens\s+used\s*(?::\s*)?([0-9][0-9,]*)", re.IGNORECASE)
+    # A match at the end of the text that more output could complete or extend.
+    USED_OPEN = re.compile(
+        r"tokens(?:\s+(?:u|us|use|used\s*(?::\s*)?(?:[0-9][0-9,]*)?)?)?\Z", re.IGNORECASE
+    )
+    JSON_MARKS = re.compile(r'\\.?|["{}]', re.DOTALL)
+    MAX_LINE_CHARS = 1_000_000
+
+    def __init__(
+        self, capture: RollingBytes, token_regex: str | None, token_format: str | None
+    ) -> None:
+        self.capture = capture
+        self.custom_regex = token_regex if token_regex != DEFAULT_TOKEN_REGEX else None
+        self.json_steps = token_format == "opencode-json"
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.used: str | None = None
+        self.carry = ""
+        self.total: int | None = None
+        self._start_line()
+
+    def feed(self, chunk: bytes) -> int | None:
+        """Count a chunk the capture already holds and return the count so far."""
+        text = self.decoder.decode(chunk)
+        if self.json_steps:
+            # The added NUL keeps the unfinished last line, even when it is empty.
+            *done, rest = (text + "\0").splitlines()
+            for piece in done:
+                self._feed_line(piece)
+                if self.line_step is not None:
+                    self.total = (self.total or 0) + self.line_step
+                self._start_line()
+            self._feed_line(rest[:-1])
+        if self.total is None and not self.custom_regex:
+            self._scan_used(text)
+        # A complete object counts before its newline, unless half a character follows.
+        step = None if self.decoder.getstate()[0] else self.line_step
+        if self.total is not None or step is not None:
+            return (self.total or 0) + (step or 0)
+        if self.custom_regex:
+            return parse_token_count(self.capture.text(), self.custom_regex)
+        return int(self.used.replace(",", "")) if self.used else None
+
+    def _scan_used(self, text: str) -> None:
+        text = self.carry + text
+        for match in self.USED.finditer(text):
+            self.used = match.group(1)
+        tail = self.USED_OPEN.search(text)
+        if tail is None:
+            self.carry = text[-5:]  # at most "token"
+        else:
+            # Shorten runs that do not change the match, so the carry stays small.
+            blanks = re.sub(r"\s+", " ", tail.group())
+            self.carry = re.sub(r"(?<=[0-9]),+", "", blanks)
+
+    def _start_line(self) -> None:
+        self.line_state = "start"
+        self.line_parts: list[str] = []
+        self.line_chars = 0
+        self.line_step: int | None = None
+        self.depth = 0
+        self.in_string = False
+        self.escaped = False
+
+    def _drop_line(self) -> None:
+        self._start_line()
+        self.line_state = "dropped"
+
+    def _feed_line(self, piece: str) -> None:
+        """Follow one line's braces so it is parsed once, when its object closes."""
+        if self.line_state == "start":
+            piece = piece.lstrip()
+            if piece:
+                self.line_state = "open" if piece[0] == "{" else "dropped"
+        elif self.line_state == "closed" and piece.strip():
+            self._drop_line()
+        if self.line_state != "open" or not piece:
+            return
+        self.line_parts.append(piece)
+        self.line_chars += len(piece)
+        if self.line_chars > self.MAX_LINE_CHARS:
+            self._drop_line()
+            return
+        start = 1 if self.escaped else 0
+        self.escaped = False
+        for match in self.JSON_MARKS.finditer(piece, start):
+            mark = match.group()
+            if mark[0] == "\\":
+                self.escaped = len(mark) == 1
+            elif mark == '"':
+                self.in_string = not self.in_string
+            elif not self.in_string:
+                self.depth += 1 if mark == "{" else -1
+                if self.depth == 0:
+                    if piece[match.end() :].strip():
+                        self._drop_line()
+                    else:
+                        self.line_step = parse_opencode_json_tokens("".join(self.line_parts))
+                        self.line_parts = []
+                        self.line_state = "closed"
+                    return
 
 
 class AsyncFileCloser:
