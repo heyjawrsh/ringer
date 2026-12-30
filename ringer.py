@@ -12040,7 +12040,9 @@ class RingerRunner:
                     elif byte in (0x90, 0x98, 0x9E, 0x9F):
                         terminal_state = "string"
                     elif byte == 0x0D:
-                        cleaned.append(0x0A)
+                        # A full macOS pty buffer can turn CR LF into CR CR LF.
+                        if not previous_cr:
+                            cleaned.append(0x0A)
                         previous_cr = True
                     elif byte == 0x0A and previous_cr:
                         previous_cr = False
