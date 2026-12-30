@@ -3241,6 +3241,7 @@ class StateWriter:
         self.version_recorded = False
         self._last_library_state: str | None = None
         self._last_library_write_monotonic = 0.0
+        self._index_cache: dict[str, tuple[tuple[int, ...], dict[str, Any] | None]] = {}
         self.token_samples: list[dict[str, Any]] = []
         self._last_token_sample_monotonic: float | None = None
 
@@ -3539,7 +3540,7 @@ class StateWriter:
 
     def _write_index_safe(self) -> None:
         try:
-            entries = scan_run_states(self.state_dir)
+            entries = scan_run_states(self.state_dir, self._index_cache)
             html = self.artifact_renderer.render_artifact_index_html(entries)
             atomic_write_text(self.artifact.index_out, html)
         except Exception as exc:
@@ -4565,41 +4566,62 @@ def reconcile_artifact_library_dead_runs(state_dir: Path) -> None:
             write_artifact_library(state_dir, library)
 
 
-def scan_run_states(state_dir: Path) -> list[dict[str, Any]]:
-    """Best-effort scan of every run state file, for the multi-run index artifact."""
+def scan_run_states(
+    state_dir: Path,
+    cache: dict[str, tuple[tuple[int, ...], dict[str, Any] | None]] | None = None,
+) -> list[dict[str, Any]]:
+    """Best-effort scan of every run state file, for the multi-run index artifact.
+
+    Pass the same cache on every call to re-read only the files that changed.
+    """
     runs_dir = state_dir / "runs"
     entries: list[dict[str, Any]] = []
+    if cache is None:
+        cache = {}
     try:
-        paths = list(runs_dir.glob("*.json"))
+        with os.scandir(runs_dir) as listing:
+            files = [item for item in listing if item.name.endswith(".json")]
     except OSError:
         return entries
-    for path in paths:
+    for item in files:
         try:
+            # Stat before reading: if the file changes in between, the next scan
+            # sees a new signature and reads it again. ctime catches a same-size
+            # rewrite whose modified time was set back.
+            stat = item.stat()
+            signature = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
+            cached = cache.get(item.name)
+            if cached is not None and cached[0] == signature:
+                if cached[1] is not None:
+                    entries.append(cached[1])
+                continue
+            path = Path(item.path)
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        try:
-            mtime = path.stat().st_mtime
         except OSError:
-            mtime = 0.0
-        entries.append(
-            {
-                "run_id": data.get("run_id", path.stem),
-                "run_name": data.get("run_name", "ringer"),
-                "identity": data.get("identity", "unknown"),
-                "state": data.get("state", "finished" if data.get("finished") else "live"),
-                "pass": data.get("pass", 0),
-                "fail": data.get("fail", 0),
-                "elapsed_s": data.get("elapsed_s", 0),
-                "started_at": data.get("started_at", ""),
-                "artifact_path": data.get("artifact_path"),
-                "report_path": data.get("report_path"),
-                "report_ready": data.get("report_ready", False),
-                "mtime": mtime,
-            }
-        )
+            continue
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            data = None
+        if not isinstance(data, dict):
+            cache[item.name] = (signature, None)
+            continue
+        entry = {
+            "run_id": data.get("run_id", path.stem),
+            "run_name": data.get("run_name", "ringer"),
+            "identity": data.get("identity", "unknown"),
+            "state": data.get("state", "finished" if data.get("finished") else "live"),
+            "pass": data.get("pass", 0),
+            "fail": data.get("fail", 0),
+            "elapsed_s": data.get("elapsed_s", 0),
+            "started_at": data.get("started_at", ""),
+            "artifact_path": data.get("artifact_path"),
+            "report_path": data.get("report_path"),
+            "report_ready": data.get("report_ready", False),
+            "mtime": stat.st_mtime,
+        }
+        cache[item.name] = (signature, entry)
+        entries.append(entry)
+    for name in set(cache) - {item.name for item in files}:
+        cache.pop(name, None)
     entries.sort(key=lambda item: item["mtime"], reverse=True)
     return entries
 
@@ -6340,6 +6362,9 @@ def render_artifact_index_html(
     """Multi-run index: one pane of glass across every run under this state_dir."""
     rows = []
     for entry in entries:
+        if "index_row" in entry:
+            rows.append(entry["index_row"])
+            continue
         state_label = str(entry.get("state", "live"))
         fail_n = entry.get("fail", 0) or 0
         color = status_color(state_label if state_label in STATUS_COLORS else ("fail" if fail_n else "pass"))
@@ -6349,10 +6374,14 @@ def render_artifact_index_html(
         pass_n = entry.get("pass", 0)
         links: list[str] = []
         artifact_path = entry.get("artifact_path")
+        # A non-HTML report's link depends on whether the report exists, and
+        # link_for_source refreshes its wrapper page, so that row is never kept.
+        keep_row = True
         if artifact_path:
             links.append(f'<a href="{html_escape(file_href(Path(str(artifact_path))))}">live</a>')
         if entry.get("report_ready") and entry.get("report_path"):
             report_path = Path(str(entry["report_path"]))
+            keep_row = is_html_artifact(report_path)
             href = (
                 renderer.link_for_source(
                     report_path,
@@ -6376,6 +6405,8 @@ def render_artifact_index_html(
           <td class="mono">{links_html}</td>
         </tr>"""
         )
+        if keep_row:
+            entry["index_row"] = rows[-1]
     body = "".join(rows) if rows else '<tr><td colspan="6" class="muted">no runs recorded yet</td></tr>'
     return f"""<!doctype html>
 <html lang="en">
