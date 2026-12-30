@@ -43,6 +43,7 @@
     logKey: "",
     logBusy: false,
     logGeneration: 0,
+    logTop: 0,
     frameKey: "",
     frameContent: "",
     frameGeneration: 0,
@@ -117,7 +118,10 @@
           ? "Needs attention"
           : "Completed";
   function replace(el, html) {
-    if (el.innerHTML === html) return;
+    // Compare the source: innerHTML reads back normalized (&quot;, disabled=""),
+    // which would redraw unchanged content on every poll.
+    if (el.rendered === html) return;
+    el.rendered = html;
     const focused = el.contains(document.activeElement)
       ? document.activeElement?.dataset.focus
       : null;
@@ -745,11 +749,20 @@
           );
       if (key !== state.logKey || generation !== state.logGeneration) return;
       const el = $("worker-log"),
-        atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+        gap = el.scrollHeight - el.scrollTop - el.clientHeight,
+        // Follow the end, but let go once the reader starts scrolling up.
+        atBottom = gap < 2 || (gap < 30 && el.scrollTop >= state.logTop);
       const text =
         raw.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "") || "No log output yet.";
-      if (el.textContent !== text) el.textContent = text;
-      if (atBottom) el.scrollTop = el.scrollHeight;
+      const shown = el.textContent;
+      // Appending keeps a text selection alive while the log grows.
+      if (shown && text !== shown && text.startsWith(shown))
+        el.firstChild.appendData(text.slice(shown.length));
+      else if (text !== shown) el.textContent = text;
+      if (atBottom) {
+        el.scrollTop = el.scrollHeight;
+        state.logTop = el.scrollTop;
+      }
       $("log-error").hidden = true;
     } catch (error) {
       if (key === state.logKey && generation === state.logGeneration) {
@@ -898,7 +911,7 @@
       if (state.view === "logs") fetchLog();
     }
     renderConnection();
-  }, 1000);
+  }, 250);
   setInterval(() => {
     if (state.refresh) fetchLibrary();
   }, 2000);
