@@ -1500,6 +1500,8 @@
     let modelsPayload = null;
     let expandedModelKey = null;
     let localStatePollFailed = false;
+    let localStatePollInFlight = false;
+    let artifactStateRefreshMs = 0;
 
     const DEFAULT_SETTINGS = {
       version: 1,
@@ -3102,10 +3104,16 @@
       syncRunNodes(currentRuns);
       applyAgentFilter();
       syncArtifactLibraryView();
-      if (viewMode === "artifact" && !opts.tick && !swapArtifactFrameToSnapshotForStateChange()) refreshArtifactView();
+      // Once a second at most, not on every state poll: this refetches the library and the page.
+      if (viewMode === "artifact" && !opts.tick && Date.now() - artifactStateRefreshMs >= 1000) {
+        artifactStateRefreshMs = Date.now();
+        if (!swapArtifactFrameToSnapshotForStateChange()) refreshArtifactView();
+      }
     }
 
     async function pollLocalState() {
+      if (localStatePollInFlight) return;
+      localStatePollInFlight = true;
       try {
         const response = await fetch(`/state.json?t=${Date.now()}`, {cache: "no-store"});
         if (!response.ok) {
@@ -3123,13 +3131,15 @@
           localStatePollFailed = true;
           swapArtifactFrameToSnapshotForStateChange();
         }
+      } finally {
+        localStatePollInFlight = false;
       }
     }
 
     configureArtifactModeAvailability();
     loadSettings();
     setInterval(() => update(currentRuns, {tick: true}), 250);
-    setInterval(pollLocalState, 1000);
+    setInterval(pollLocalState, 250);
     pollLocalState();
 
     (function loadTauriHudBridge() {
