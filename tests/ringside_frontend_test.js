@@ -11,7 +11,8 @@ const source = fs.readFileSync(
 function environment(payload, native = false) {
   class Element {
     constructor() {
-      this.innerHTML = "";
+      this.html = "";
+      this.redraws = 0;
       this.textContent = "";
       this.dataset = {};
       this.value = "";
@@ -21,6 +22,22 @@ function environment(payload, native = false) {
       this.events = {};
       this.attrs = {};
       this.classList = { toggle() {} };
+    }
+    // Browsers read quotes back unescaped, so innerHTML differs from what was set.
+    get innerHTML() {
+      return this.html;
+    }
+    set innerHTML(value) {
+      this.html = value.replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+      this.redraws++;
+    }
+    get firstChild() {
+      return {
+        appendData: (more) => {
+          this.textContent += more;
+          this.appends = (this.appends || 0) + 1;
+        },
+      };
     }
     contains() {
       return false;
@@ -101,7 +118,7 @@ function environment(payload, native = false) {
       fetch: async (url) => {
         calls.push(url);
         const resource = String(url).replace(/^http:\/\/127\.0\.0\.1:9876/, "");
-        const value = payload[resource];
+        const value = await payload[resource];
         if (value instanceof Error) throw value;
         return {
           ok: value !== undefined,
@@ -274,7 +291,7 @@ const data = {
   );
   assert.match(env.el("frame-wrap").children[0].srcdoc, /saved version/);
   data["/api/runs"] = new Error("disconnected");
-  env.timers.find((t) => t.ms === 1000).fn();
+  env.timers.find((t) => t.ms === 250).fn();
   await settle();
   assert.match(env.el("runs-error").textContent, /disconnected/);
   assert.match(env.el("task-table").innerHTML, /zombie/);
@@ -302,11 +319,11 @@ const data = {
     /Offline native run/,
   );
   data["/api/runs"] = new Error("HUD offline");
-  native.timers.find((t) => t.ms === 1000).fn();
+  native.timers.find((t) => t.ms === 250).fn();
   await settle();
   assert.match(native.el("compact-runs").innerHTML, /Offline native run/);
   data["/api/runs"] = { runs: [run, history] };
-  native.timers.find((t) => t.ms === 1000).fn();
+  native.timers.find((t) => t.ms === 250).fn();
   await settle();
   native.nativeRuns([]);
   assert.match(native.el("compact-runs").innerHTML, /Release/);
@@ -323,8 +340,110 @@ const data = {
   await settle();
   assert.match(empty.el("run-picker").innerHTML, /No runs yet/);
   assert.equal(empty.el("open-folder").disabled, true);
+
+  // Polling: 250 ms for runs and the open log, one request at a time.
+  const quoted = {
+    ...run,
+    tasks: [{ ...run.tasks[0], check_output_tail: `said "no" and 'never'` }],
+  };
+  const live = { ...data, "/api/runs": { runs: [quoted] } };
+  const poll = environment(live);
+  await settle();
+  assert.deepEqual(
+    poll.timers.map((t) => t.ms),
+    [250, 2000, 15000],
+  );
+  const page = fs.readFileSync(
+    path.join(__dirname, "../dashboard/ringside.html"),
+    "utf8",
+  );
+  assert.match(page, /setInterval\(pingViewer, 5000\)/);
+  const refresh = poll.timers[0].fn;
+  const log = "/logs/release/redirect";
+  const count = (url) => poll.calls.filter((c) => c === url).length;
+  const hold = (url) => {
+    const value = live[url];
+    let release;
+    live[url] = new Promise((resolve) => {
+      release = () => {
+        live[url] = value;
+        resolve(value);
+      };
+    });
+    return release;
+  };
+  // Open the log first so both requests are polled.
+  poll.click({ action: "logs" });
+  await settle();
+  for (const [slow, other] of [
+    ["/api/runs", log],
+    [log, "/api/runs"],
+  ]) {
+    const release = hold(slow);
+    const before = [count(slow), count(other)];
+    for (let i = 0; i < 4; i++) {
+      refresh();
+      await settle();
+    }
+    assert.equal(count(slow), before[0] + 1, `${slow} piled up`);
+    assert.equal(count(other), before[1] + 4, `${other} waited for ${slow}`);
+    release();
+    await settle();
+    refresh();
+    await settle();
+    assert.equal(count(slow), before[0] + 2, `${slow} did not resume`);
+  }
+  // An unchanged run is not redrawn, even with quotes in its check output.
+  const redraws = poll.el("task-inspector").redraws;
+  assert.ok(redraws > 0);
+  refresh();
+  await settle();
+  assert.equal(poll.el("task-inspector").redraws, redraws);
+  // The log follows its end, lets go when scrolled up, and grows in place.
+  const worker = poll.el("worker-log");
+  worker.clientHeight = 100;
+  worker.scrollHeight = 1000;
+  worker.scrollTop = 900;
+  refresh();
+  await settle();
+  assert.equal(worker.scrollTop, 1000);
+  worker.scrollTop = 885;
+  refresh();
+  await settle();
+  assert.equal(worker.scrollTop, 885);
+  live[log] += "\nmore";
+  refresh();
+  await settle();
+  assert.equal(worker.textContent, "raw <worker> log\nmore");
+  assert.equal(worker.appends, 1);
+  assert.equal(worker.scrollTop, 885);
+
+  // The per-run page (`--browser`) has its own runs poll.
+  const legacy = fs.readFileSync(
+    path.join(__dirname, "../dashboard/dashboard.html"),
+    "utf8",
+  );
+  assert.match(legacy, /setInterval\(pollLocalState, 250\)/);
+  const answers = [];
+  const legacyPoll = vm.runInNewContext(
+    `let localStatePollInFlight = false, localStatePollFailed = false;
+    const IS_TAURI = true;
+    ${legacy.match(/async function pollLocalState\(\) \{[\s\S]*?\n    \}\n/)[0]}
+    pollLocalState`,
+    {
+      fetch: () => new Promise((resolve) => answers.push(resolve)),
+      update() {},
+    },
+  );
+  legacyPoll();
+  legacyPoll();
+  assert.equal(answers.length, 1);
+  answers[0]({ ok: false });
+  await settle();
+  legacyPoll();
+  assert.equal(answers.length, 2);
   console.log(
-    "PASS: retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states",
+    "PASS: retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states, 250 ms polling without pile-up",
   );
 })().catch((error) => {
   console.error(error);
