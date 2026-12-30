@@ -171,6 +171,53 @@ class IndexFlushCacheTests(unittest.TestCase):
         report.unlink()
         self.assertIn("/report.md\"", self.flush_and_check())
 
+    def test_row_is_rendered_again_when_its_run_file_changes(self) -> None:
+        self.assertNotIn("renamed", self.flush_and_check())
+        self.write_run("old-1", run_name="renamed", artifact_path=str(self.artifacts / "moved.html"))
+        page = self.flush_and_check()
+        self.assertIn("renamed", page)
+        self.assertIn("/moved.html", page)
+        self.assertNotIn("/old-1.html", page)
+
+    def test_row_follows_a_linked_page_that_becomes_a_symlink(self) -> None:
+        for name in ("old-1.html", "old-1-report.html"):
+            with self.subTest(name=name):
+                page = self.artifacts / name
+                for target in ("first.html", "second.html"):
+                    page.symlink_to(self.state_dir / target)
+                    written = self.flush_and_check()
+                    self.assertIn(f"/{target}", written)
+                    self.assertNotIn(f"/{name}", written)
+                    page.unlink()
+                self.assertIn(f"/{name}", self.flush_and_check())
+                page.write_text("a real page", encoding="utf-8")
+                self.assertIn(f"/{name}", self.flush_and_check())
+
+    def test_row_follows_a_folder_that_becomes_a_symlink(self) -> None:
+        pages = self.state_dir / "outer" / "pages"
+        pages.mkdir(parents=True)
+        self.write_run(
+            "elsewhere",
+            artifact_path=str(pages / "live.html"),
+            report_path=str(pages / "report.html"),
+        )
+        self.assertIn("/outer/pages/live.html", self.flush_and_check())
+        # The parent folder, then the one above it.
+        for folder, moved in ((pages, "moved"), (pages.parent, "moved-again")):
+            folder.rename(self.state_dir / moved)
+            folder.symlink_to(self.state_dir / moved)
+            written = self.flush_and_check()
+            self.assertIn(f"/{moved}", written)
+            self.assertNotIn("/outer/pages/live.html", written)
+            folder.unlink()
+            (self.state_dir / moved).rename(folder)
+            self.assertIn("/outer/pages/live.html", self.flush_and_check())
+
+    def test_unusable_link_path_does_not_stop_the_page(self) -> None:
+        self.write_run("odd", artifact_path="/no\0where/live.html")
+        self.assertIn("name-odd", self.flush_and_check())
+        self.assertIn("name-odd", self.flush_and_check())
+
     def test_unchanged_folder_is_not_read_again(self) -> None:
         everything = self.run_file_reads(lambda: scan_run_states(self.state_dir))
         self.assertEqual(OLD_RUNS + 1, len(everything))
