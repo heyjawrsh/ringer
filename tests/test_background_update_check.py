@@ -13,6 +13,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -322,6 +323,17 @@ class BackgroundUpdateCheckTests(unittest.TestCase):
         self._wait_for(lambda: self._fetches() == ["start", "end"], "the fetch to end")
 
         self._wait_for(lambda: self._children() <= before, "the finished check to be reaped", timeout=5)
+
+    def test_background_check_finishes_without_process_groups(self) -> None:
+        config = ringer.AppConfig.load(self.root / "config.toml")
+        with mock.patch.object(ringer, "perform_self_update") as perform, mock.patch.object(
+            os, "killpg"
+        ), mock.patch.object(os, "getpgrp"):
+            # Windows has neither function; the patches put them back afterwards.
+            del os.killpg, os.getpgrp
+            ringer.run_background_update_check(config, self.command[1:])
+        perform.assert_called_once()
+        self.assertTrue(hasattr(os, "killpg"))
 
 
 if __name__ == "__main__":

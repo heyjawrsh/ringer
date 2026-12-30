@@ -1551,8 +1551,8 @@ def spawn_background_update_check(
 def run_background_update_check(config: AppConfig, argv: list[str]) -> None:
     perform_self_update(config=config, argv=argv, force=True, apply=False)
     # A git that timed out can leave its transport helper running. This process
-    # leads its own group, so end whatever is still in it.
-    if os.getpgrp() == os.getpid():
+    # leads its own group, so end whatever is still in it. Windows has no groups.
+    if hasattr(os, "killpg") and os.getpgrp() == os.getpid():
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         os.killpg(os.getpgrp(), signal.SIGTERM)
 
