@@ -6933,6 +6933,10 @@ def artifact_is_ringer_generated(artifact_root, relative_parts):
     def html_name(value):
         return value.endswith(".html") and name(value[:-5])
 
+    def project_slug(value):
+        """What project_artifact_slug makes: live/<slug>/ and versions/<slug>/ hold a project's pages."""
+        return name(value) and re.fullmatch(r".+-[0-9a-f]{12}", value) is not None
+
     parts = relative_parts
     if not parts or any(not isinstance(part, str) for part in parts):
         return False
@@ -6944,12 +6948,16 @@ def artifact_is_ringer_generated(artifact_root, relative_parts):
     elif len(parts) == 3 and name(parts[1]):
         if parts[0] == "versions":
             generated = html_name(parts[2])
+        elif parts[0] == "live":
+            generated = project_slug(parts[1]) and html_name(parts[2])
         elif parts[0] == "view" and parts[2].endswith(".html"):
             stem = parts[2][:-5]
             generated = any(
                 stem[index:index + 2] == "--" and name(stem[:index]) and name(stem[index + 2:])
                 for index in range(len(stem) - 1)
             )
+    elif len(parts) == 4 and parts[0] == "versions":
+        generated = project_slug(parts[1]) and name(parts[2]) and html_name(parts[3])
     if not generated:
         return False
     try:
@@ -11637,11 +11645,10 @@ class RingerRunner:
                             path.resolve().relative_to(runtime.taskdir.resolve()).as_posix()
                         )
         except Exception as exc:
-            with contextlib.suppress(Exception):
-                append_text(
-                    runtime.log_path,
-                    f"[ringer.py] questions harvest failed for {path}: {exc}\n",
-                )
+            append_worker_log(
+                runtime.log_path,
+                f"[ringer.py] questions harvest failed for {path}: {exc}\n",
+            )
 
     def _write_run_report(self) -> None:
         elapsed_s = max(0.0, time.monotonic() - self.started_at_monotonic)
@@ -11954,8 +11961,10 @@ class RingerRunner:
         command = self.manifest.integration_check
         if not command.strip():
             return None
-        log_path = (self.manifest.workdir / "logs" / "integration.log").resolve()
-        with contextlib.suppress(FileNotFoundError):
+        # Resolve only the folder: a link planted at the log itself must be
+        # removed, never followed to the file it names.
+        log_path = (self.manifest.workdir / "logs").resolve() / "integration.log"
+        with contextlib.suppress(OSError):
             log_path.unlink()
         failed_tasks = sum(1 for runtime in self.runtimes if runtime.status != "pass")
         if failed_tasks:
@@ -11989,13 +11998,14 @@ class RingerRunner:
             stdout, _ = await proc.communicate()
             if proc.returncode != 0:
                 message = stdout.decode("utf-8", errors="replace")
-                self._write_integration_log(
-                    log_path,
-                    command,
-                    stdout,
-                    returncode=proc.returncode,
-                    setup_error="git worktree add failed",
-                )
+                with contextlib.suppress(WorkerLogRefused):
+                    self._write_integration_log(
+                        log_path,
+                        command,
+                        stdout,
+                        returncode=proc.returncode,
+                        setup_error="git worktree add failed",
+                    )
                 shutil.rmtree(scratch_root, ignore_errors=True)
                 return IntegrationResult(
                     status="fail",
@@ -12029,13 +12039,17 @@ class RingerRunner:
                     kill_process_group(proc)
                     stdout, _ = await proc.communicate()
             duration_s = time.monotonic() - started
-            self._write_integration_log(
-                log_path,
-                command,
-                stdout,
-                returncode=proc.returncode,
-                timed_out=timed_out,
-            )
+            log_error = ""
+            try:
+                self._write_integration_log(
+                    log_path,
+                    command,
+                    stdout,
+                    returncode=proc.returncode,
+                    timed_out=timed_out,
+                )
+            except WorkerLogRefused as exc:
+                log_error = f"[ringer.py] integration log refused ({exc})\n"
         finally:
             if worktrees and self.manifest.repo is not None:
                 remove_proc = await asyncio.create_subprocess_exec(
@@ -12060,8 +12074,9 @@ class RingerRunner:
                 if scratch_root is not None:
                     shutil.rmtree(scratch_root, ignore_errors=True)
 
-        output = stdout.decode("utf-8", errors="replace") if stdout else ""
-        status = "timeout" if timed_out else ("pass" if proc.returncode == 0 else "fail")
+        output = log_error + (stdout.decode("utf-8", errors="replace") if stdout else "")
+        passed = proc.returncode == 0 and not log_error
+        status = "timeout" if timed_out else ("pass" if passed else "fail")
         return IntegrationResult(
             status=status,
             returncode=proc.returncode,
@@ -12082,24 +12097,31 @@ class RingerRunner:
         timed_out: bool = False,
         setup_error: str = "",
     ) -> None:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
         framing = (
             f"[ringer.py] integration started {datetime.now(timezone.utc).isoformat()}\n"
             f"[ringer.py] command: {command} < /dev/null\n"
         ).encode("utf-8", errors="replace")
-        with log_path.open("wb") as fh:
-            fh.write(framing)
-            fh.write(output)
-            if output and not output.endswith(b"\n"):
-                fh.write(b"\n")
-            if setup_error:
-                fh.write(f"[ringer.py] {setup_error}\n".encode("utf-8"))
-            if timed_out:
-                fh.write(
-                    f"[ringer.py] integration timed out after "
-                    f"{self.manifest.integration_timeout_s}s\n".encode("utf-8")
-                )
-            fh.write(f"[ringer.py] integration exited rc={returncode}\n".encode("utf-8"))
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            # The check runs worker-written code, so a link can be planted here
+            # after the first unlink too.
+            with contextlib.suppress(FileNotFoundError):
+                log_path.unlink()
+            with os.fdopen(open_worker_log(log_path, WORKER_LOG_APPEND), "ab") as fh:
+                fh.write(framing)
+                fh.write(output)
+                if output and not output.endswith(b"\n"):
+                    fh.write(b"\n")
+                if setup_error:
+                    fh.write(f"[ringer.py] {setup_error}\n".encode("utf-8"))
+                if timed_out:
+                    fh.write(
+                        f"[ringer.py] integration timed out after "
+                        f"{self.manifest.integration_timeout_s}s\n".encode("utf-8")
+                    )
+                fh.write(f"[ringer.py] integration exited rc={returncode}\n".encode("utf-8"))
+        except OSError as exc:
+            raise WorkerLogRefused("unwritable") from exc
 
     async def kill_all_workers(self) -> None:
         procs = list(self.active_processes.values())
