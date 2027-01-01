@@ -50,12 +50,21 @@ reuse_open_tab = true
 backend = "jsonl"
 jsonl_path = "~/.ringer/runs.jsonl"
 
-# Optional Supabase/Postgres logging. The env file should define:
+# Optional Postgres logging, with any Postgres host (self-hosted, RDS, Neon,
+# Supabase). The env file should define:
 # SUPABASE_DB_HOST, SUPABASE_DB_PORT, SUPABASE_DB_USER,
 # SUPABASE_DB_PASSWORD, SUPABASE_DB_NAME.
+# Ringer verifies the server's certificate and host name (sslmode=verify-full)
+# and stops run, ask and demo before any worker starts if it cannot. Add
+# SUPABASE_DB_SSLROOTCERT=/path/to/root.crt to the env file: the root
+# certificate file your host provides (a plain Postgres root certificate,
+# despite the name). Without it, the computer's trusted certificates are used,
+# which suits hosts signed by a public CA.
+# verify_server = false connects encrypted but unverified (sslmode=require):
+# anyone on the network path can then pose as the server, and every run warns.
 # [eval.postgres]
 # env_file = "~/.supabase.env"
-# SUPABASE_DB_SSLROOTCERT is also required: path to the server's root certificate file.
+# verify_server = true
 
 [engines.codex]
 # Public default resolves this with shutil.which("codex"). Set an absolute path
