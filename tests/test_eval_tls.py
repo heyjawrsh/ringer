@@ -81,6 +81,8 @@ VERIFY_FAILURES = (
     "certificate verification.",
     'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
     'could not read root certificate file "/certs/garbage.crt": no certificate or crl found',
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
+    "SSL certificate's name contains embedded null",
 )
 
 # Each with the host name the certificate names, which the stop message quotes.

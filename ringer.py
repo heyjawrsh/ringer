@@ -6403,7 +6403,7 @@ class Dashboard:
 # Those, and errors a server sends after it was verified ("no pg_hba.conf entry for
 # host ..., SSL encryption", "connection requires a valid client certificate"),
 # keep the JSONL fallback.
-EVAL_SERVER_UNVERIFIED_MARKERS = ("certificate verify failed", "server certificate", "root certificate")
+EVAL_SERVER_UNVERIFIED_MARKERS = ("certificate verify failed", "server certificate", "root certificate", "name contains embedded null")
 # A certificate for another host ("server certificate for ... does not match host
 # name") is checked before those markers: a root file or the opt-out is the wrong
 # fix there, so it stops with its own message.
