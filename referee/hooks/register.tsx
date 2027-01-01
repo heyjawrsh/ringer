@@ -20,6 +20,19 @@ async function openPane($: EngineInterface, cfg: Config) {
   return $.ui.open({ id: 'referee', title: 'Referee', columns: cfg.paneColumns, rows: 14 })
 }
 
+// Ringside makes a new token each start and writes it here, so read it on every poll.
+// No file means no header, which a Ringside from before sign-in accepts.
+async function tokenHeader($: EngineInterface, port: number): Promise<Record<string, string>> {
+  try {
+    const home = (await $.env.get('HOME')) ?? ''
+    const folder = (await $.env.get('RINGER_HOME'))?.trim().replace(/^~(?=\/|$)/, home) || `${home}/.ringer`
+    const token = (await $.fs.read(`${folder}/hud-token-${port}`)).trim()
+    return token ? { 'X-Ringside-Token': token } : {}
+  } catch {
+    return {}
+  }
+}
+
 // Fetch one Ringside snapshot; prevent overlapping requests and late session writes.
 type Lifecycle = { inFlight: boolean; generation: number }
 async function poll($: EngineInterface, cfg: Config, life: Lifecycle) {
@@ -34,7 +47,7 @@ async function poll($: EngineInterface, cfg: Config, life: Lifecycle) {
     if (!cfg.statusLine && !(await $.ui.panes()).some(pane => pane.id === 'referee')) return
     let response
     try {
-      response = await $.http.fetch(`http://127.0.0.1:${cfg.port}/api/runs`, { method: 'GET' })
+      response = await $.http.fetch(`http://127.0.0.1:${cfg.port}/api/runs`, { method: 'GET', headers: await tokenHeader($, cfg.port) })
       if (!response.ok) throw new Error('Ringside unavailable')
     } catch {
       if (current === life.generation) await update($, snapshot, old => ({ ...old, error: 'unreachable' as const }))
