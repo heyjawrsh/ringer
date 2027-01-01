@@ -317,6 +317,25 @@ check_interval_s = 3600
 
 Every worker attempt — pass, fail, timeout, retry — is logged with its spec, engine, duration, token count, and the raw check output. Local JSONL by default; point `[eval.postgres]` at a database to aggregate across machines. Failure rows are the point: they tell you which spec styles, engines, and task shapes actually work, so the swarm gets better on evidence instead of vibes.
 
+### Postgres eval logging: the server is verified
+
+Postgres logging works with any Postgres host: self-hosted, RDS, Neon, Supabase. Ringer verifies the server's certificate and host name (`sslmode=verify-full`) before it sends anything, so nobody on the network path can pose as your database and read or alter the rows.
+
+- **Root certificate.** Set `SUPABASE_DB_SSLROOTCERT=/path/to/root.crt` in the `[eval.postgres]` env file to the root certificate file your host provides (Supabase: Database Settings, SSL Configuration; RDS publishes a CA bundle; a self-hosted server: the CA that signed its certificate). The key keeps its old name but is a plain Postgres root certificate, not Supabase-specific.
+- **No file set.** Ringer checks the server against the computer's trusted certificates: the bundle Python's `ssl` module reports (`SSL_CERT_FILE` when set), else libpq's `sslrootcert=system`. That works for hosts signed by a public CA, such as Neon. libpq's `system` needs libpq 16 or newer (the `psycopg[binary]` wheel bundles libpq 18); with an older libpq, set the file. On native Windows, set the file: Neon's docs report that libpq's `sslrootcert=system` does not work there.
+- **Checked before any work.** `run`, `ask` and `demo` connect once before the HUD or any worker starts. A server that cannot be verified stops the command with exit 2, the reason from libpq and the fix: no worker runs and no tokens are spent. A server that offers no TLS stops the same way, since Ringer will not send it the password in cleartext; the fix there is to enable TLS on the server or set `backend = "jsonl"`. A certificate issued for another host name also stops, and its fix is to set `SUPABASE_DB_HOST` to a host name the certificate covers (the message quotes the name libpq found), not a root file. Ringer never retries with weaker settings.
+- **Opt-out.** `verify_server = false` under `[eval.postgres]` connects encrypted but without verifying the server (`sslmode=require`, SCRAM password auth only). Anyone on the network path can then pose as the server, so every run prints a warning while it is off. The opt-out needs libpq 16 or newer for `require_auth`; with an older libpq the connection fails and rows go to the JSONL fallback with a warning.
+- **Other failures keep working.** Missing env keys, a missing `psycopg`, an unreachable host, a rejected password, a server rule that refuses the connection (`pg_hba.conf`), a client certificate the server rejects, a handshake the far end drops, or a port that is not serving Postgres log to the JSONL file with a `fallback_reason`, as before, now with a warning. A connection that drops mid-run does the same, so finished work is kept, and warns once.
+
+**Upgrading:** JSONL users see no change. Postgres runs stop, before any worker, until configured in these common cases:
+
+- **Supabase.** Its certificates chain to Supabase's own root, not a public CA. Download the root certificate from the project's database settings (SSL Configuration) and point `SUPABASE_DB_SSLROOTCERT` at it.
+- **A self-hosted server with a self-signed certificate.** Point `SUPABASE_DB_SSLROOTCERT` at the CA that signed it, or at the certificate itself.
+- **Native Windows Python, where no CA bundle is found.** Set `SUPABASE_DB_SSLROOTCERT` to your host's root certificate file, even for a host signed by a public CA.
+- **A server that offers no TLS,** which earlier versions used unencrypted. Enable TLS on the server or set `backend = "jsonl"`.
+
+Any other Postgres host whose certificate is not signed by a public CA needs its root certificate file the same way. `verify_server = false` is the last resort, for a host whose certificate cannot be checked at all.
+
 ## Model performance log
 
 ### Model identity taxonomy
@@ -412,7 +431,7 @@ Every community PR that lands in main is credited here — that's a project rule
 - [@davekopecek](https://github.com/davekopecek) (Dave Kopecek) — committed the design-reference fixture so the design-token guard runs on every machine (#30)
 - [@snapsynapse](https://github.com/snapsynapse) (Sam Rogers) — graceful shutdown on SIGINT/SIGTERM with worker-tree cleanup and finished state, plus the 14-test end-to-end CLI regression suite (#4)
 - [@mlava](https://github.com/mlava) (Mark Lavercombe) — named setup failures across every diagnostic surface (#37), `run --baseline`, the no-workers check preflight (#38), guidance on check-writing failure modes (#57), early warnings for missing worker commands (#59), and preserving fix-swarm patches across retries (#56)
-- [@eazene](https://github.com/eazene) (Ezana Azene) — same-origin checks on the local Ringside HUD, serving worker artifacts sandboxed without following links, and refusing symlinked, hard-linked and non-regular worker logs, so the worker log can no longer make ringer write, read or block outside the task folder
+- [@eazene](https://github.com/eazene) (Ezana Azene) — same-origin checks on the local Ringside HUD, serving worker artifacts sandboxed without following links, and refusing symlinked, hard-linked and non-regular worker logs, so the worker log can no longer make ringer write, read or block outside the task folder; and verifying the eval database server's certificate and host name
 - [@antmcc-hub](https://github.com/antmcc-hub) (Ant McCallum) — the design for per-start token auth on the Ringside HUD, and keeping test runs from leaving a HUD running
 
 Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the philosophy and what gets a PR merged fast. The short version: small and scoped, rebased on current main, every claim backed by an executed test. Authorship is always preserved — where a maintainer pushes a mechanical fix to your branch, you remain the commit author.
@@ -423,7 +442,7 @@ Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the phi
 
 ## Requirements
 
-- Python 3.12+ (stdlib only; `psycopg` needed only for the optional Postgres eval backend)
+- Python 3.12+ (stdlib only; `psycopg` needed only for the optional Postgres eval backend, where verifying against the system store needs libpq 16+; with an older libpq set the root certificate file, see [Postgres eval logging](#postgres-eval-logging-the-server-is-verified))
   - **Changed:** the supported floor moved from 3.11 to 3.12. CI has only ever run 3.12, so 3.11 was a promise nothing enforced — the honest fix is to state the version we actually test. Today's code still happens to run on 3.11; that is no longer guaranteed, and 3.11 breakage won't be treated as a bug.
 - At least one agent CLI (Codex works out of the box)
 - Rust toolchain, only if you're building Ringside from source
