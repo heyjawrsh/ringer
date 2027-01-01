@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import dataclasses
 import errno
 import itertools
 import json
@@ -402,24 +403,162 @@ class WorkerLogNoFollowTests(unittest.TestCase):
     def test_identity_mismatch_from_worker_output_is_not_written_through_a_planted_log(self):
         self.run_case("symlink", reported_model="other-model")
 
-    def runner_with_planted_log(self, root):
+    def runner_with_planted_log(self, root, *, expect_files=("done.txt",), worktrees=False, config_extra=()):
         sentinel = root / "sentinel"
         sentinel.write_bytes(b"outside\n")
         (root / "config.toml").write_text('\n'.join([
             f'state_dir = {json.dumps(str(root / "state"))}',
             '[eval]', 'backend = "jsonl"', f'jsonl_path = {json.dumps(str(root / "eval.jsonl"))}',
-            '[artifact]', 'enabled = false',
+            '[artifact]', 'enabled = false', *config_extra,
         ]))
-        manifest = ringer.Manifest.from_obj({
+        manifest = {
             "run_name": "planted-log", "workdir": str(root / "work"),
-            "tasks": [{"key": "task", "spec": "s", "check": "true", "expect_files": ["done.txt"]}],
-        })
-        runner = ringer.RingerRunner(manifest, ringer.AppConfig.load(root / "config.toml"),
+            "tasks": [{"key": "task", "spec": "s", "check": "true", "expect_files": list(expect_files)}],
+        }
+        if worktrees:
+            # A plain folder, so every git worktree command fails and logs why.
+            (root / "repo").mkdir()
+            manifest.update(worktrees=True, repo=str(root / "repo"))
+        runner = ringer.RingerRunner(ringer.Manifest.from_obj(manifest), ringer.AppConfig.load(root / "config.toml"),
                                      "worker-log-test", dashboard_enabled=False)
         runtime, = runner.runtimes
-        runtime.taskdir.mkdir(parents=True)
+        if not worktrees:
+            runtime.taskdir.mkdir(parents=True)
         runtime.log_path.symlink_to(sentinel)
         return runner, runtime, sentinel
+
+    def assert_sentinel_untouched_and_unharvested(self, root, sentinel):
+        self.assertEqual(sentinel.read_bytes(), b"outside\n")
+        state_files = [path for path in (root / "state").rglob("*") if path.is_file()]
+        self.assertFalse([path for path in state_files if b"outside" in path.read_bytes()])
+
+    def test_harvest_skips_a_planted_worker_log_and_copies_a_regular_one(self):
+        def plant(kind, log_path, sentinel):
+            log_path.unlink()
+            if kind == "symlink":
+                log_path.symlink_to(sentinel)
+            elif kind == "hardlink":
+                os.link(sentinel, log_path)
+            elif kind == "fifo":
+                os.mkfifo(log_path)
+            else:
+                log_path.write_bytes(b"regular log\n")
+                os.utime(log_path, ns=(1_000_000_000 * 10**9, 1_000_000_000 * 10**9))
+
+        # FIFO was already skipped before the fix (is_file() is false for it).
+        for kind in ("symlink", "hardlink", "fifo", "regular"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                runner, runtime, sentinel = self.runner_with_planted_log(root, expect_files=("worker.log",))
+                plant(kind, runtime.log_path, sentinel)
+                target = ringer.artifact_deliverables_dir(runner.config.state_dir, runner.run_id,
+                                                          runtime.task.key) / "worker.log"
+                runner._harvest_deliverables_on_pass(runtime)
+                if kind == "regular":
+                    self.assertEqual(target.read_bytes(), b"regular log\n")
+                    self.assertEqual(target.stat().st_mtime_ns, runtime.log_path.stat().st_mtime_ns)
+                    self.assertEqual([item["name"] for item in runtime.deliverables], ["worker.log"])
+                    continue
+                self.assertFalse(target.exists())
+                self.assertEqual(runtime.deliverables, [])
+                self.assert_sentinel_untouched_and_unharvested(root, sentinel)
+                # A link is skipped before its target's size could reach the notes.
+                with mock.patch.object(ringer, "DELIVERABLE_MAX_BYTES", 1):
+                    runner._harvest_deliverables_on_pass(runtime)
+                self.assertEqual(runtime.deliverable_notes, [])
+
+    def test_harvest_refuses_a_worker_log_swapped_for_a_link_after_its_lstat(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runner, runtime, sentinel = self.runner_with_planted_log(root, expect_files=("worker.log",))
+            runtime.log_path.unlink()
+            runtime.log_path.write_bytes(b"regular log\n")
+            regular_info = runtime.log_path.lstat()
+            runtime.log_path.unlink()
+            runtime.log_path.symlink_to(sentinel)
+            # The lstat saw a regular file; the worker swaps in a link before the copy.
+            with mock.patch.object(ringer.Path, "lstat", return_value=regular_info):
+                with self.assertRaisesRegex(ringer.WorkerLogRefused, "^symlink$"):
+                    runner._harvest_deliverables_on_pass(runtime)
+            self.assert_sentinel_untouched_and_unharvested(root, sentinel)
+
+    def test_refused_log_after_a_passed_check_leaves_one_error_row(self):
+        # The identity line is refused after the pass-time harvest; the copy
+        # failure line is refused inside it.
+        for reported_model, copy_fails in ((None, True), ("other-model", False)):
+            with self.subTest(reported_model=reported_model), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                runner, runtime, sentinel = self.runner_with_planted_log(root)
+                runtime.task = dataclasses.replace(runtime.task, model="expected-model")
+                (runtime.taskdir / "done.txt").write_text("done\n")
+                worker = ringer.WorkerResult(0, False, None, reported_model=reported_model)
+                copy_fault = OSError(errno.EIO, "copy broke") if copy_fails else None
+                with mock.patch.object(runner, "_run_worker", mock.AsyncMock(return_value=worker)), \
+                        mock.patch.object(ringer.shutil, "copy2", wraps=ringer.shutil.copy2,
+                                          side_effect=copy_fault):
+                    asyncio.run(runner._run_task(runtime))
+                runner.logger.close()
+                rows = [json.loads(line) for line in (root / "eval.jsonl").read_text().splitlines()]
+                self.assertEqual([row["verdict"] for row in rows], ["ERROR"])
+                self.assertIn("worker_error=worker log refused (symlink)", rows[0]["notes"])
+                self.assertEqual((runtime.status, runtime.final_verdict), ("fail", "ERROR"))
+                self.assertEqual(sentinel.read_bytes(), b"outside\n")
+
+    def test_renderer_shows_a_planted_log_link_not_its_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            outside = root / "outside.log"
+            outside.write_bytes(b"x" * 300_007)
+            os.utime(outside, (994_000_000, 994_000_000))  # July 2001
+            log_path = root / "task" / "worker.log"
+            log_path.parent.mkdir()
+            log_path.symlink_to(outside)
+            wrapper = root / "artifacts" / "view.html"
+            ringer.ArtifactRenderer(root / "artifacts" / "index.html").write_wrapper(
+                log_path, wrapper, run_name="run", task_key="task")
+            html = wrapper.read_text(encoding="utf-8")
+            for leaked in ("300,007", "300007", "2001-"):
+                self.assertNotIn(leaked, html)
+
+    def test_worktree_add_failure_line_is_not_written_through_a_planted_log(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runner, runtime, sentinel = self.runner_with_planted_log(root, worktrees=True)
+            with self.assertRaisesRegex(ringer.WorkerLogRefused, "^symlink$"):
+                asyncio.run(runner._prepare_taskdir(runtime))
+            self.assert_sentinel_untouched_and_unharvested(root, sentinel)
+
+    def test_worktree_remove_failure_line_is_not_written_through_a_planted_log(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runner, runtime, sentinel = self.runner_with_planted_log(root, worktrees=True)
+            runtime.taskdir.mkdir(parents=True)
+            with self.assertRaisesRegex(ringer.WorkerLogRefused, "^symlink$"):
+                asyncio.run(runner._cleanup_worktree_on_pass(runtime))
+            self.assert_sentinel_untouched_and_unharvested(root, sentinel)
+
+    def test_report_snapshot_failure_line_is_not_written_through_a_planted_log(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runner, runtime, sentinel = self.runner_with_planted_log(root, worktrees=True)
+            (runtime.taskdir / "report.md").mkdir(parents=True)
+            with self.assertRaisesRegex(ringer.WorkerLogRefused, "^symlink$"):
+                runner._snapshot_worktree_reports(runtime)
+            self.assert_sentinel_untouched_and_unharvested(root, sentinel)
+
+    def test_steering_observation_failure_line_is_not_written_through_a_planted_log(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "steering").mkdir()
+            (root / "steering" / "observations").write_text("a file, so the observation cannot be written\n")
+            runner, runtime, sentinel = self.runner_with_planted_log(
+                root, config_extra=("[steering]", f'dir = {json.dumps(str(root / "steering"))}'))
+            verify = ringer.VerifyResult(ok=True, check_returncode=0, check_timed_out=False, raw_output_excerpt="")
+            with self.assertRaisesRegex(ringer.WorkerLogRefused, "^symlink$"):
+                runner._write_steering_observation(
+                    runtime, resolved_model="model", retrying=False, worker=ringer.WorkerResult(0, False, None),
+                    verify=verify, verdict="PASS", duration_ms=0)
+            self.assert_sentinel_untouched_and_unharvested(root, sentinel)
 
     def test_setup_error_line_is_not_written_through_a_planted_log(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -453,7 +592,7 @@ class WorkerLogNoFollowTests(unittest.TestCase):
             path = Path(temp) / "worker.log"
             previous_umask = os.umask(0o022)
             try:
-                fd = ringer.open_worker_log(path)
+                fd = ringer.open_worker_log(path, ringer.WORKER_LOG_APPEND)
                 old_style = path.with_name("old-style.log")
                 old_style.open("a").close()
             finally:
@@ -502,7 +641,7 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                 ringer.os, "open", side_effect=OSError(errno.EOPNOTSUPP, "socket")
             ) as open_log:
                 with self.assertRaisesRegex(ringer.WorkerLogRefused, "^not a regular file$"):
-                    ringer.open_worker_log(path)
+                    ringer.open_worker_log(path, ringer.WORKER_LOG_APPEND)
                 self.assertEqual(open_log.call_count, 1)
                 with self.assertRaisesRegex(ringer.WorkerLogRefused, "^not a regular file$"):
                     ringer.append_worker_log(path, "must not write")
@@ -519,12 +658,12 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                                  (errno.EACCES, "unwritable"), (errno.ENOSPC, "unwritable")):
                 with self.subTest(errno=code), mock.patch.object(ringer.os, "open", side_effect=OSError(code, "fault")):
                     with self.assertRaisesRegex(ringer.WorkerLogRefused, f"^{reason}$"):
-                        ringer.open_worker_log(path)
+                        ringer.open_worker_log(path, ringer.WORKER_LOG_APPEND)
                     self.assertEqual(ringer.read_worker_log_tail(path, 100), b"")
             with mock.patch.object(ringer.os, "close", wraps=os.close) as close:
                 with mock.patch.object(ringer.os, "fstat", return_value=mock.Mock(st_mode=stat.S_IFIFO)):
                     with self.assertRaisesRegex(ringer.WorkerLogRefused, "^not a regular file$"):
-                        ringer.open_worker_log(path)
+                        ringer.open_worker_log(path, ringer.WORKER_LOG_APPEND)
                 fd = close.call_args.args[0]
                 with self.assertRaises(OSError):
                     os.fstat(fd)

@@ -8945,15 +8945,24 @@ class RingerRunner:
                         runtime.last_check_timed_out = verify.check_timed_out
                         runtime.last_check_output = verify.raw_output_excerpt
                     duration_ms = int((time.monotonic() - attempt_started) * 1000)
-                    self._log_attempt(runtime, current_spec, retrying, worker, verify, verdict, duration_ms)
                     if verdict == "PASS":
-                        self._harvest_deliverables_on_pass(runtime)
-                        with self.lock:
-                            runtime.status = "pass"
-                            runtime.final_verdict = verdict
-                            runtime.ended_at_monotonic = time.monotonic()
-                        await self._cleanup_worktree_on_pass(runtime)
+                        # The row is written once the pass-time steps are done, so a
+                        # refused log there leaves an ERROR row that agrees with the state.
+                        try:
+                            self._harvest_deliverables_on_pass(runtime)
+                            with self.lock:
+                                runtime.status = "pass"
+                                runtime.final_verdict = verdict
+                                runtime.ended_at_monotonic = time.monotonic()
+                            await self._cleanup_worktree_on_pass(runtime)
+                        except WorkerLogRefused as exc:
+                            worker = dataclass_replace(worker, error=exc.task_error())
+                            verdict = verdict_for(worker, verify)
+                            raise
+                        finally:
+                            self._log_attempt(runtime, current_spec, retrying, worker, verify, verdict, duration_ms)
                         return
+                    self._log_attempt(runtime, current_spec, retrying, worker, verify, verdict, duration_ms)
                     if attempt < max_attempts and verdict in {"FAIL", "TIMEOUT"}:
                         failure_context = build_failure_context(runtime.log_path, verify.raw_output_excerpt)
                         current_spec = (
@@ -8967,7 +8976,7 @@ class RingerRunner:
                         runtime.ended_at_monotonic = time.monotonic()
                     return
             except WorkerLogRefused as exc:
-                error = f"worker log refused ({exc})"
+                error = exc.task_error()
                 with self.lock:
                     runtime.attempts = runtime.attempts or 1
                     runtime.worker_pid = None
@@ -9010,22 +9019,30 @@ class RingerRunner:
             expect_files = tuple(candidates)
         for expect_path in expect_files:
             source = Verifier._expect_file_path(runtime.taskdir, expect_path)
+            # A worker can replace its own log with a link to a file outside the
+            # task folder, so the log is judged by lstat, as the renderer does.
+            # A planted link or non-file is skipped like any other non-file,
+            # before its target's size can reach the notes.
+            worker_log = is_worker_log(source)
             try:
-                stat = source.stat()
+                info = source.lstat() if worker_log else source.stat()
             except OSError:
                 continue
-            if not source.is_file():
+            if not stat.S_ISREG(info.st_mode) or (worker_log and info.st_nlink != 1):
                 continue
-            if stat.st_size > DELIVERABLE_MAX_BYTES:
+            if info.st_size > DELIVERABLE_MAX_BYTES:
                 notes.append(
                     f"{source.name} was not copied because it is larger than 20 MB "
-                    f"({stat.st_size:,} bytes)."
+                    f"({info.st_size:,} bytes)."
                 )
                 continue
             target = target_dir / source.name
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, target)
+                if worker_log:
+                    copy_worker_log(source, target)
+                else:
+                    shutil.copy2(source, target)
                 copied_size = target.stat().st_size
             except OSError as exc:
                 append_worker_log(
@@ -9241,7 +9258,7 @@ class RingerRunner:
         async def worker_log():
             # Keep ownership of the attempt's descriptor through every write,
             # including flush/close, without treating spawn errors as log errors.
-            fd = open_worker_log(log_path)
+            fd = open_worker_log(log_path, WORKER_LOG_APPEND)
             try:
                 log_fh = os.fdopen(fd, "ab")
             except OSError as exc:
@@ -9386,12 +9403,36 @@ class RingerRunner:
         mismatch = bool(reported_model and resolved_model and reported_model != resolved_model)
         stamped_model = reported_model or resolved_model
         expected_model = resolved_model if mismatch else None
+        # A refused log write still gets this attempt's row, as an ERROR, and
+        # is raised after it so the task ends the same way.
+        refusal: WorkerLogRefused | None = None
         if mismatch:
-            append_worker_log(
-                runtime.log_path,
-                f"[ringer.py] identity: harness reported {reported_model} "
-                f"but manifest/config expected {resolved_model}\n",
-            )
+            try:
+                append_worker_log(
+                    runtime.log_path,
+                    f"[ringer.py] identity: harness reported {reported_model} "
+                    f"but manifest/config expected {resolved_model}\n",
+                )
+            except WorkerLogRefused as exc:
+                refusal = exc
+        if refusal is None:
+            try:
+                self._write_steering_observation(
+                    runtime,
+                    resolved_model=stamped_model,
+                    retrying=retrying,
+                    worker=worker,
+                    verify=verify,
+                    verdict=verdict,
+                    duration_ms=duration_ms,
+                )
+            except WorkerLogRefused as exc:
+                refusal = exc
+            except Exception:
+                pass
+        if refusal is not None:
+            worker = dataclass_replace(worker, error=refusal.task_error())
+            verdict = verdict_for(worker, verify)
         reasoning_effort = effective_reasoning_effort_from_command(
             runtime.last_worker_command
         )
@@ -9407,20 +9448,6 @@ class RingerRunner:
             notes_parts.append(f"missing_expect_files={json.dumps(list(verify.missing_files))}")
         notes_parts.append("raw_check_output_first_2000_chars:")
         notes_parts.append(verify.raw_output_excerpt)
-        try:
-            self._write_steering_observation(
-                runtime,
-                resolved_model=stamped_model,
-                retrying=retrying,
-                worker=worker,
-                verify=verify,
-                verdict=verdict,
-                duration_ms=duration_ms,
-            )
-        except WorkerLogRefused:
-            raise
-        except Exception:
-            pass
         self.logger.log_attempt(
             {
                 "run_id": self.run_id,
@@ -9447,6 +9474,8 @@ class RingerRunner:
                 "retry": retrying,
             }
         )
+        if refusal is not None:
+            raise refusal
 
     def _write_steering_observation(
         self,
@@ -9850,6 +9879,10 @@ def read_dashboard_html() -> str:
 class WorkerLogRefused(Exception):
     """A worker log could not safely be opened or written."""
 
+    def task_error(self) -> str:
+        """The error a task that ends on this refusal records."""
+        return f"worker log refused ({self})"
+
 
 # macOS and Linux, the supported runtimes, have all three flags. Windows has
 # none of them: there the helpers still refuse a non-regular or hard-linked log
@@ -9862,14 +9895,17 @@ WORKER_LOG_OPEN_FLAGS = (
     | getattr(os, "O_CLOEXEC", 0)
     | getattr(os, "O_BINARY", 0)
 )
+WORKER_LOG_APPEND = os.O_WRONLY | os.O_APPEND | os.O_CREAT
 
 
-def open_worker_log(path: Path) -> int:
+def open_worker_log(path: Path, access: int) -> int:
+    """Open a worker log with access (WORKER_LOG_APPEND or os.O_RDONLY), refusing
+    a symlink, a hard link or anything but a regular file."""
     fd = None
     try:
         # 0o666 under the umask is the mode Path.open("a") gave worker logs
         # before, so setups that read logs from another account keep working.
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | WORKER_LOG_OPEN_FLAGS, 0o666)
+        fd = os.open(path, access | WORKER_LOG_OPEN_FLAGS, 0o666)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise WorkerLogRefused("not a regular file")
@@ -9898,7 +9934,7 @@ def append_worker_log(path: Path, text: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise WorkerLogRefused("unwritable") from exc
-    fd = open_worker_log(path)
+    fd = open_worker_log(path, WORKER_LOG_APPEND)
     try:
         data = memoryview(text.encode("utf-8", errors="replace"))
         while data:
@@ -9918,28 +9954,48 @@ def append_worker_log(path: Path, text: str) -> None:
 def read_worker_log_tail(path: Path, max_bytes: int) -> bytes:
     if max_bytes <= 0:
         return b""
-    fd = None
     try:
-        fd = os.open(path, os.O_RDONLY | WORKER_LOG_OPEN_FLAGS)
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            return b""
-        os.lseek(fd, max(0, info.st_size - max_bytes), os.SEEK_SET)
-        chunks = []
-        remaining = min(info.st_size, max_bytes)
-        while remaining:
-            chunk = os.read(fd, remaining)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks)
+        fd = open_worker_log(path, os.O_RDONLY)
+    except WorkerLogRefused:
+        # Readers show a refused or missing log as empty; only writers fail the task.
+        return b""
+    try:
+        return read_open_worker_log_tail(fd, max_bytes)
     except OSError:
         return b""
     finally:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def read_open_worker_log_tail(fd: int, max_bytes: int) -> bytes:
+    """The last max_bytes of the log open on fd, read from its fstat size."""
+    size = os.fstat(fd).st_size
+    os.lseek(fd, max(0, size - max_bytes), os.SEEK_SET)
+    chunks = []
+    remaining = min(size, max_bytes)
+    while remaining:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def copy_worker_log(source: Path, target: Path) -> None:
+    """Copy a worker log without following a link planted in its place,
+    keeping the mode and mtime shutil.copy2 would have kept."""
+    fd = open_worker_log(source, os.O_RDONLY)
+    try:
+        info = os.fstat(fd)
+        data = read_open_worker_log_tail(fd, DELIVERABLE_MAX_BYTES)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    target.write_bytes(data)
+    os.chmod(target, stat.S_IMODE(info.st_mode))
+    os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
 def tail_lines(path: Path, line_count: int) -> list[str]:
