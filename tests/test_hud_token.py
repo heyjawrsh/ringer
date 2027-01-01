@@ -401,13 +401,13 @@ class LaunchPageFolderTests(unittest.TestCase):
         ringer_home = self.home / "ringer-home"
         # xdg-user-dir prints the home folder itself when no download folder is set.
         page, _run = self.open_on("linux", self.home)
-        self.assertEqual(page.parent, ringer_home)
+        self.assertEqual(page.parent.resolve(), ringer_home.resolve())
         self.assert_private_launch_page(page)
         (self.home / "Downloads").mkdir()
         for platform in ("darwin", "win32"):
             with self.subTest(platform=platform):
                 page, run = self.open_on(platform, self.home / "Downloads")
-                self.assertEqual(page.parent, ringer_home)
+                self.assertEqual(page.parent.resolve(), ringer_home.resolve())
                 run.assert_not_called()
 
     @unittest.skipUnless(POSIX, "file modes are POSIX-only")
@@ -434,7 +434,7 @@ class LaunchPageFolderTests(unittest.TestCase):
                         mock.patch.object(ringer.os, "getuid", return_value=account_uid), \
                         contextlib.redirect_stderr(stderr):
                     page, _run = self.open_on("linux", FileNotFoundError())
-                self.assertEqual(page.parent, self.home / "ringer-home")
+                self.assertEqual(page.parent.resolve(), (self.home / "ringer-home").resolve())
                 self.assert_private_launch_page(page)
                 self.assertEqual(list(downloads.iterdir()), [])
                 self.assertIn("use the printed link", stderr.getvalue())
