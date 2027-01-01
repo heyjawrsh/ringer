@@ -17,6 +17,7 @@ import shlex
 import signal
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -791,6 +792,9 @@ class EngineBinDiagnostic:
 @dataclass(frozen=True)
 class PostgresEvalConfig:
     env_file: Path
+    # False connects encrypted (sslmode=require) without verifying the server:
+    # the explicit opt-out for hosts whose certificate cannot be checked.
+    verify_server: bool = True
 
 
 @dataclass(frozen=True)
@@ -1580,7 +1584,14 @@ def load_eval_config(raw: Any, state_dir: Path) -> EvalConfig:
         if env_file_raw is None:
             raise ValueError("eval.postgres.env_file is required")
         env_file = Path(env_file_raw).expanduser().resolve()
-        postgres = PostgresEvalConfig(env_file=env_file)
+        verify_server = postgres_raw.get("verify_server", True)
+        if not isinstance(verify_server, bool):
+            # "false" is a string, and bool("false") is True: never guess a security opt-out.
+            raise ValueError(
+                "eval.postgres.verify_server must be true or false, "
+                f"got {type(verify_server).__name__} {verify_server!r}"
+            )
+        postgres = PostgresEvalConfig(env_file=env_file, verify_server=verify_server)
     if backend == "postgres" and postgres is None:
         raise ValueError("eval.backend='postgres' requires [eval.postgres].env_file")
     return EvalConfig(backend=backend, jsonl_path=jsonl_path, postgres=postgres)
@@ -6379,6 +6390,31 @@ class Dashboard:
             remove_launch_pages(self.port)
 
 
+# libpq reports a failed connection only as text (no SQLSTATE), so its words are
+# the one signal that the server could not be verified: a bad chain ("certificate
+# verify failed"), a wrong host ("server certificate for ... does not match host
+# name"), a missing root file ("root certificate file ... does not exist") and a
+# server without TLS ("server does not support SSL").
+EVAL_SERVER_UNVERIFIED_MARKERS = ("certificate", "SSL")
+
+
+class EvalServerUnverified(Exception):
+    """The eval database server could not be verified, so the run stops before any worker."""
+
+    def __init__(self, *, reason: str, root_cert: str, env_file: Path) -> None:
+        checked_against = "the system store" if root_cert == "system" else root_cert
+        super().__init__(
+            "the eval database server could not be verified, so no worker was started.\n"
+            f"  Reason: {reason}\n"
+            f"  Checked against: {checked_against}\n"
+            f"  Fix: set the root certificate file your Postgres host provides in {env_file}:\n"
+            "    SUPABASE_DB_SSLROOTCERT=/path/to/root.crt\n"
+            "  Or connect encrypted but unverified (anyone on the network path can then "
+            "impersonate the server) with this line under [eval.postgres] in your ringer config:\n"
+            "    verify_server = false"
+        )
+
+
 class EvalLogger:
     def __init__(self, config: EvalConfig) -> None:
         self.config = config
@@ -6412,7 +6448,9 @@ class EvalLogger:
                 )
                 return
             except Exception as exc:
-                self._fallback_reason = f"Supabase insert failed: {exc}"
+                # Finished work is kept in the JSONL file rather than lost; the
+                # connection is never reopened, so this warns once per run.
+                self._fall_back(f"Supabase insert failed: {exc}")
                 self._close_conn()
         self._write_jsonl(row)
 
@@ -6423,28 +6461,54 @@ class EvalLogger:
         try:
             import psycopg  # type: ignore[import-not-found]
         except Exception as exc:
-            self._fallback_reason = f"psycopg import failed: {exc}"
+            self._fall_back(f"psycopg import failed: {exc}")
             return
-        if self.config.postgres is None:
+        postgres = self.config.postgres
+        if postgres is None:
             self._fallback_reason = "postgres eval config missing"
             return
-        creds = parse_env_file(self.config.postgres.env_file)
+        creds = parse_env_file(postgres.env_file)
         required = [
             "SUPABASE_DB_HOST",
             "SUPABASE_DB_PORT",
             "SUPABASE_DB_USER",
             "SUPABASE_DB_PASSWORD",
             "SUPABASE_DB_NAME",
-            "SUPABASE_DB_SSLROOTCERT",
         ]
         missing = [key for key in required if not creds.get(key)]
         if missing:
-            self._fallback_reason = f"missing Supabase env keys: {', '.join(missing)}"
+            self._fall_back(f"missing Supabase env keys: {', '.join(missing)}")
             return
-        root_cert = creds["SUPABASE_DB_SSLROOTCERT"]
-        if not Path(root_cert).is_file():
-            self._fallback_reason = f"Supabase root certificate not found: {root_cert}"
-            return
+        if postgres.verify_server:
+            configured = creds.get("SUPABASE_DB_SSLROOTCERT")
+            if configured:
+                root_path = Path(configured).expanduser()
+                if not root_path.is_file():
+                    raise EvalServerUnverified(
+                        reason=f"root certificate file not found: {configured}",
+                        root_cert=configured,
+                        env_file=postgres.env_file,
+                    )
+                root_cert = str(root_path)
+            else:
+                # The computer's trusted certificates. psycopg[binary] bundles an
+                # OpenSSL whose own certificate folder (/usr/lib/psycopg-openssl)
+                # exists on no normal system, so libpq's sslrootcert=system finds
+                # no roots there; Python's ssl module names the system bundle, or
+                # SSL_CERT_FILE when set. "system" is left to libpq only when
+                # Python finds no bundle file.
+                root_cert = ssl.get_default_verify_paths().cafile or "system"
+            tls = {"sslmode": "verify-full", "sslrootcert": root_cert}
+        else:
+            self._warn(
+                "verify_server = false under [eval.postgres]: the eval database connection is "
+                "encrypted but the server is not verified, so anyone on the network path can "
+                "impersonate it and read or alter what ringer writes"
+            )
+            # Unverified, an impersonator could ask for the password in cleartext;
+            # SCRAM never sends it. A verified server needs no such limit, so md5
+            # and pooler hosts keep working there.
+            tls = {"sslmode": "require", "require_auth": "scram-sha-256"}
         try:
             self._conn = psycopg.connect(
                 host=creds["SUPABASE_DB_HOST"],
@@ -6454,13 +6518,23 @@ class EvalLogger:
                 dbname=creds["SUPABASE_DB_NAME"],
                 autocommit=True,
                 connect_timeout=5,
-                sslmode="verify-full",
-                sslrootcert=root_cert,
-                require_auth="scram-sha-256",
                 gssencmode="disable",
+                **tls,
             )
         except Exception as exc:
-            self._fallback_reason = f"Supabase connect failed: {exc}"
+            if postgres.verify_server and any(marker in str(exc) for marker in EVAL_SERVER_UNVERIFIED_MARKERS):
+                raise EvalServerUnverified(
+                    reason=str(exc), root_cert=tls["sslrootcert"], env_file=postgres.env_file
+                ) from exc
+            self._fall_back(f"Supabase connect failed: {exc}")
+
+    def _fall_back(self, reason: str) -> None:
+        self._fallback_reason = reason
+        self._warn(f"eval rows go to {self._fallback_path} instead of Postgres: {reason}")
+
+    @staticmethod
+    def _warn(text: str) -> None:
+        print(f"ringer.py: warning: {text}", file=sys.stderr, flush=True)
 
     def _write_jsonl(self, row: dict[str, Any]) -> None:
         self._fallback_path.parent.mkdir(parents=True, exist_ok=True)
@@ -9319,6 +9393,7 @@ class RingerRunner:
         identity: str,
         dashboard_enabled: bool = True,
         force_browser: bool = False,
+        eval_logger: EvalLogger | None = None,
     ) -> None:
         self.manifest = manifest
         self.config = config
@@ -9351,7 +9426,9 @@ class RingerRunner:
             if dashboard_enabled
             else None
         )
-        self.logger = EvalLogger(config.eval)
+        # run_manifest's callers open the logger before any HUD or worker starts,
+        # so a server that cannot be verified stops the command first.
+        self.logger = eval_logger if eval_logger is not None else EvalLogger(config.eval)
         self.verifier = Verifier()
         self.semaphore = asyncio.Semaphore(manifest.max_parallel)
         self.active_processes: dict[int, asyncio.subprocess.Process] = {}
@@ -11175,6 +11252,8 @@ def run_one_request(config: AppConfig, args: argparse.Namespace) -> int:
         config,
         [workdir, *args.source, *args.state],
     )
+    # Same as `run`: connect to the eval database before anything starts.
+    eval_logger = EvalLogger(config.eval)
     # Same as `run`: a worker never starts while the watch page is dark.
     ensure_hud_running(config, open_browser=False)
     result = asyncio.run(
@@ -11184,6 +11263,7 @@ def run_one_request(config: AppConfig, args: argparse.Namespace) -> int:
             identity=identity,
             dashboard_enabled=True,
             force_browser=False,
+            eval_logger=eval_logger,
         )
     )
     answer_path = workdir / "answer" / "answer.md"
@@ -11389,6 +11469,7 @@ async def run_manifest(
     identity: str,
     dashboard_enabled: bool,
     force_browser: bool,
+    eval_logger: EvalLogger,
 ) -> int:
     runner = RingerRunner(
         manifest,
@@ -11396,6 +11477,7 @@ async def run_manifest(
         identity=identity,
         dashboard_enabled=dashboard_enabled,
         force_browser=force_browser,
+        eval_logger=eval_logger,
     )
     register_active_run(
         runner.run_id,
@@ -12165,6 +12247,9 @@ def main(argv: list[str] | None = None) -> int:
             # workers, so a missing engine binary must not block it.
             return asyncio.run(run_baseline(manifest, config=config))
         preflight_engine_bins(manifest, config)
+        # Connect once, before the HUD or any worker starts: an eval database
+        # server that cannot be verified stops the run here, with no tokens spent.
+        eval_logger = EvalLogger(config.eval)
         if args.command == "run":
             start_catalog_auto_refresh()
         if dashboard_enabled and not args.browser:
@@ -12176,6 +12261,7 @@ def main(argv: list[str] | None = None) -> int:
                 identity=identity,
                 dashboard_enabled=dashboard_enabled,
                 force_browser=args.browser,
+                eval_logger=eval_logger,
             )
         )
     except KeyboardInterrupt:
