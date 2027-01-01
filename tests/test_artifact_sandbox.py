@@ -218,30 +218,33 @@ class ArtifactSandboxTests(unittest.TestCase):
                                     os.replace(replacement, path)
                             return result
 
-                        with mock.patch.object(ringer, "artifact_is_ringer_generated", side_effect=classify):
-                            status, headers, body = self.request(port, relative)
-                        self.assertEqual(fired, [True])
-                        self.assertIn(status, (200, 404))
-                        self.assertNotIn(self.REPLACEMENT, body)
-                        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
-                        if status == 200:
-                            self.assertEqual(body, self.ORIGINAL)
-                            self.assertEqual(headers.get("Content-Security-Policy"),
-                                             None if generated else self.CSP)
-                        # Each race gets a fresh parent without following planted links.
-                        if path.parent.is_symlink():
-                            path.parent.unlink()
-                        else:
-                            path.unlink()
-                            path.parent.rmdir()
-                        moved = self.base / "old-directory"
-                        if moved.exists():
-                            (moved / path.name).unlink()
-                            moved.rmdir()
-                        outside = self.base / "replacement-directory"
-                        if outside.exists():
-                            (outside / path.name).unlink()
-                            outside.rmdir()
+                        try:
+                            with mock.patch.object(ringer, "artifact_is_ringer_generated", side_effect=classify):
+                                status, headers, body = self.request(port, relative)
+                            self.assertEqual(fired, [True])
+                            self.assertIn(status, (200, 404))
+                            self.assertNotIn(self.REPLACEMENT, body)
+                            self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+                            if status == 200:
+                                self.assertEqual(body, self.ORIGINAL)
+                                self.assertEqual(headers.get("Content-Security-Policy"),
+                                                 None if generated else self.CSP)
+                        finally:
+                            # Each race gets a fresh parent without following planted links. Also after a
+                            # failed assertion: the next write() into a leftover fifo would block forever.
+                            if path.parent.is_symlink():
+                                path.parent.unlink()
+                            else:
+                                path.unlink()
+                                path.parent.rmdir()
+                            moved = self.base / "old-directory"
+                            if moved.exists():
+                                (moved / path.name).unlink()
+                                moved.rmdir()
+                            outside = self.base / "replacement-directory"
+                            if outside.exists():
+                                (outside / path.name).unlink()
+                                outside.rmdir()
 
 
 class WorkerPageAssetTests(InMemoryServersCase):

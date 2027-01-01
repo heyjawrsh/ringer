@@ -112,7 +112,7 @@ function environment(payload, native = false, auth = {}) {
     fetch: async (url, options = {}) => {
       calls.push(url);
       const headers = options.headers || {};
-      requests.push({ url: String(url), headers });
+      requests.push({ url: String(url), headers, method: options.method || "GET" });
       const resource = String(url).replace(/^http:\/\/127\.0\.0\.1:9876/, "");
       if (resource === "/api/session") {
         const ok = JSON.parse(options.body).code === "good-code";
@@ -299,6 +299,10 @@ const data = {
     env.el("frame-wrap").children[0].srcdoc,
     /base href="http:\/\/127\.0\.0\.1:9876\/k\/key123\/artifacts\/versions\/release-v1.html" target="_blank"/,
   );
+  // The server answers GET with 405: opening a folder is a POST, so a link or an image cannot trigger it.
+  await env.el("open-folder").onclick();
+  const openFolder = env.requests.find((r) => r.url.startsWith("/api/open-folder"));
+  assert.equal(openFolder.method, "POST");
   env.timers.find((t) => t.ms === 2000).fn();
   await settle();
   assert.equal(

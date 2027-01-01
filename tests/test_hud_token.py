@@ -83,6 +83,18 @@ class TokenRouteTests(InMemoryServersCase):
                     "token": server.access.token, "artifact_key": server.access.artifact_key})
                 self.assertEqual(self.session(server, launch)[0], 403)
 
+    def test_session_refuses_a_cross_site_origin_without_spending_the_code(self):
+        for server, _ in self.servers:
+            code = server.access.mint_launch_code()
+            body = json.dumps({"code": code}).encode()
+            for extra in (("Origin", "http://evil.example"), ("Sec-Fetch-Site", "cross-site")):
+                with self.subTest(server=type(server).__name__, extra=extra):
+                    status, response = self.request(server, "POST", "/api/session", [self.host(server), extra], body)
+                    self.assertEqual((status, response), (403, b"forbidden"))
+            # The same code still signs a same-origin tab in, so the refusals above were the Origin check.
+            own = [self.host(server), ("Origin", f"http://127.0.0.1:{server.port}")]
+            self.assertEqual(self.request(server, "POST", "/api/session", own, body)[0], 200)
+
     def test_launch_code_expires(self):
         hud = self.servers[0][0]
         with mock.patch.object(ringer.time, "monotonic", return_value=1000.0):
