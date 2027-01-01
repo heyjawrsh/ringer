@@ -69,7 +69,7 @@ BASE_CALL = {
 }
 
 # Real messages from the libpq 18 that psycopg[binary] 3.3.11 bundles, captured against
-# Postgres 17 containers and stand-in servers (only the port is changed).
+# Postgres 17 containers and stand-in servers, with the port, user, database and paths changed.
 VERIFY_FAILURES = (
     'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
     "SSL error: certificate verify failed",
