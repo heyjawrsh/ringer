@@ -6734,7 +6734,8 @@ def project_root_for(project: str | None) -> str | None:
             if git_entry.is_dir():
                 return str(directory)
             if git_entry.is_file():
-                for line in git_entry.read_text(encoding="utf-8").splitlines():
+                # A run without a repo uses its workdir, where a worker can plant these.
+                for line in read_worker_log_tail(git_entry, 65536).decode("utf-8").splitlines():
                     if line.startswith("gitdir:"):
                         gitdir_text = line.removeprefix("gitdir:").strip()
                         break
@@ -6745,7 +6746,7 @@ def project_root_for(project: str | None) -> str | None:
                 gitdir = (directory / gitdir_text).resolve()
                 commondir_file = gitdir / "commondir"
                 if commondir_file.exists():
-                    common_text = commondir_file.read_text(encoding="utf-8").strip()
+                    common_text = read_worker_log_tail(commondir_file, 65536).decode("utf-8").strip()
                     if not common_text:
                         return str(resolved)
                     common_dir = (gitdir / common_text).resolve()
@@ -7037,6 +7038,10 @@ def record_pilot_decision(
     if not isinstance(decision_file, str) or not decision_file:
         raise PilotDecisionError(
             "invalid", f"run {run_id} has no pilot decision-file path"
+        )
+    if Path(decision_file).parent.is_symlink():
+        raise PilotDecisionError(
+            "invalid", f"run {run_id}'s pilot decision folder is a link; not writing through it"
         )
     payload = {"decision": decision, "decided_at": utc_now_iso()}
     if decision == "revise":
@@ -11503,14 +11508,14 @@ class RingerRunner:
         self.active_processes: dict[int, asyncio.subprocess.Process] = {}
         self.consecutive_failed_attempts = 0
         self.stop_reason: str | None = None
-        self.foundation_patch_path = (
-            self.manifest.workdir / "foundation.patch"
-        ).resolve()
+        # Only the workdir is resolved. Nothing below it is, neither folder nor
+        # file: a link planted there, by this run or an earlier one, is refused.
+        self.workdir_root = self.manifest.workdir.resolve()
+        self.integration_log_path = self.workdir_root / "logs" / "integration.log"
+        self.foundation_patch_path = self.workdir_root / "foundation.patch"
         self.foundation_patch = b""
         self.foundation_paths: set[str] = set()
-        self.pilot_decision_path = (
-            self.manifest.workdir / "control" / "pilot.decision"
-        ).resolve()
+        self.pilot_decision_path = self.workdir_root / "control" / "pilot.decision"
 
     async def run(self) -> int:
         self.manifest.workdir.mkdir(parents=True, exist_ok=True)
@@ -11635,20 +11640,24 @@ class RingerRunner:
         if not self.manifest.questions_file:
             return
         path = runtime.taskdir / self.manifest.questions_file
+        if not os.path.lexists(path):
+            return
         try:
-            if path.is_file():
-                questions = path.read_text(encoding="utf-8", errors="replace")
-                with self.lock:
-                    runtime.questions = questions
-                    with contextlib.suppress(ValueError):
-                        runtime.harvested_paths.add(
-                            path.resolve().relative_to(runtime.taskdir.resolve()).as_posix()
-                        )
-        except Exception as exc:
+            questions = read_worker_file(path, self.workdir_root).decode("utf-8", errors="replace")
+        except OSError as exc:
+            with self.lock:
+                runtime.questions = f"[ringer.py] {self.manifest.questions_file} was not read: {exc}"
             append_worker_log(
                 runtime.log_path,
                 f"[ringer.py] questions harvest failed for {path}: {exc}\n",
             )
+            return
+        with self.lock:
+            runtime.questions = questions
+            with contextlib.suppress(ValueError):
+                runtime.harvested_paths.add(
+                    path.resolve().relative_to(runtime.taskdir.resolve()).as_posix()
+                )
 
     def _write_run_report(self) -> None:
         elapsed_s = max(0.0, time.monotonic() - self.started_at_monotonic)
@@ -11723,10 +11732,12 @@ class RingerRunner:
                         runtime.questions.rstrip() or "(empty file)",
                     ]
                 )
-        (self.manifest.workdir / "RUN_REPORT.md").write_text(
-            "\n".join(lines) + "\n",
-            encoding="utf-8",
-        )
+        path = self.workdir_root / "RUN_REPORT.md"
+        try:
+            replace_worker_file(path, ("\n".join(lines) + "\n").encode("utf-8"), self.workdir_root)
+        except WorkerLogRefused as exc:
+            # Runs while the run is ending: say so, and let it finish.
+            print(f"[ringer.py] run report was not written ({exc}): {path}", file=sys.stderr)
 
     async def _run_foundation_gate(self) -> bool:
         foundation_runtime = next(
@@ -11808,7 +11819,10 @@ class RingerRunner:
         if diff_proc.returncode != 0:
             message = stderr.decode("utf-8", errors="replace").strip()
             return False, message or "git diff failed while exporting foundation"
-        self.foundation_patch_path.write_bytes(patch)
+        try:
+            replace_worker_file(self.foundation_patch_path, patch, self.workdir_root)
+        except WorkerLogRefused as exc:
+            return False, f"foundation patch was not written ({exc}): {self.foundation_patch_path}"
         self.foundation_patch = patch
         self.foundation_paths = foundation_paths_from_patch(patch)
         if not patch:
@@ -11827,8 +11841,8 @@ class RingerRunner:
             asyncio.create_task(self._run_held_task(runtime, release))
             for runtime in held_runtimes
         ]
-        with contextlib.suppress(FileNotFoundError):
-            self.pilot_decision_path.unlink()
+        with contextlib.suppress(OSError):
+            remove_worker_file(self.pilot_decision_path, self.workdir_root)
         try:
             await self._run_task(pilot_runtime)
             held_count = len(held_runtimes)
@@ -11875,8 +11889,8 @@ class RingerRunner:
                             "lane(s) were never started."
                         )
                         return False
-                    with contextlib.suppress(FileNotFoundError):
-                        self.pilot_decision_path.unlink()
+                    with contextlib.suppress(OSError):
+                        remove_worker_file(self.pilot_decision_path, self.workdir_root)
                     await self._run_task(
                         pilot_runtime,
                         revision_note=note,
@@ -11938,11 +11952,19 @@ class RingerRunner:
 
     async def _wait_for_pilot_decision(self) -> tuple[str, str | None]:
         deadline = time.monotonic() + self.manifest.pilot_wait_s
+        refused = ""
         while True:
             try:
-                payload = json.loads(self.pilot_decision_path.read_text(encoding="utf-8"))
-            except (FileNotFoundError, OSError, json.JSONDecodeError):
+                payload = json.loads(read_worker_file(self.pilot_decision_path, self.workdir_root))
+            except (OSError, ValueError) as exc:
                 payload = None
+                if isinstance(exc, OSError) and not refused and os.path.lexists(self.pilot_decision_path):
+                    refused = str(exc)
+                    print(
+                        f"[ringer.py] pilot decision file was not read: {refused}: {self.pilot_decision_path}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             if isinstance(payload, dict):
                 decision = payload.get("decision")
                 if decision == "approve":
@@ -11961,11 +11983,9 @@ class RingerRunner:
         command = self.manifest.integration_check
         if not command.strip():
             return None
-        # Resolve only the folder: a link planted at the log itself must be
-        # removed, never followed to the file it names.
-        log_path = (self.manifest.workdir / "logs").resolve() / "integration.log"
+        log_path = self.integration_log_path
         with contextlib.suppress(OSError):
-            log_path.unlink()
+            remove_worker_file(log_path, self.workdir_root)
         failed_tasks = sum(1 for runtime in self.runtimes if runtime.status != "pass")
         if failed_tasks:
             return IntegrationResult(
@@ -12097,31 +12117,21 @@ class RingerRunner:
         timed_out: bool = False,
         setup_error: str = "",
     ) -> None:
-        framing = (
+        data = (
             f"[ringer.py] integration started {datetime.now(timezone.utc).isoformat()}\n"
             f"[ringer.py] command: {command} < /dev/null\n"
-        ).encode("utf-8", errors="replace")
-        try:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            # The check runs worker-written code, so a link can be planted here
-            # after the first unlink too.
-            with contextlib.suppress(FileNotFoundError):
-                log_path.unlink()
-            with os.fdopen(open_worker_log(log_path, WORKER_LOG_APPEND), "ab") as fh:
-                fh.write(framing)
-                fh.write(output)
-                if output and not output.endswith(b"\n"):
-                    fh.write(b"\n")
-                if setup_error:
-                    fh.write(f"[ringer.py] {setup_error}\n".encode("utf-8"))
-                if timed_out:
-                    fh.write(
-                        f"[ringer.py] integration timed out after "
-                        f"{self.manifest.integration_timeout_s}s\n".encode("utf-8")
-                    )
-                fh.write(f"[ringer.py] integration exited rc={returncode}\n".encode("utf-8"))
-        except OSError as exc:
-            raise WorkerLogRefused("unwritable") from exc
+        ).encode("utf-8", errors="replace") + output
+        if output and not output.endswith(b"\n"):
+            data += b"\n"
+        if setup_error:
+            data += f"[ringer.py] {setup_error}\n".encode("utf-8")
+        if timed_out:
+            data += (
+                f"[ringer.py] integration timed out after "
+                f"{self.manifest.integration_timeout_s}s\n"
+            ).encode("utf-8")
+        data += f"[ringer.py] integration exited rc={returncode}\n".encode("utf-8")
+        replace_worker_file(log_path, data, self.workdir_root)
 
     async def kill_all_workers(self) -> None:
         procs = list(self.active_processes.values())
@@ -13954,7 +13964,15 @@ def open_worker_log(path: Path, access: int) -> int:
     try:
         # 0o666 under the umask is the mode Path.open("a") gave worker logs
         # before, so setups that read logs from another account keep working.
-        fd = os.open(path, access | WORKER_LOG_OPEN_FLAGS, 0o666)
+        if NOFOLLOW_OPENS:
+            # The folder too: a worker can swap it for a link between attempts.
+            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                fd = os.open(path.name, access | WORKER_LOG_OPEN_FLAGS, 0o666, dir_fd=folder)
+            finally:
+                os.close(folder)
+        else:
+            fd = os.open(path, access | WORKER_LOG_OPEN_FLAGS, 0o666)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise WorkerLogRefused("not a regular file")
@@ -13965,7 +13983,8 @@ def open_worker_log(path: Path, access: int) -> int:
         result, fd = fd, None
         return result
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            # Linux says ENOTDIR where the folder is the link.
             reason = "symlink"
         elif exc.errno in (errno.EISDIR, errno.ENXIO, errno.ENODEV, errno.EOPNOTSUPP):
             reason = "not a regular file"
@@ -14045,6 +14064,98 @@ def copy_worker_log(source: Path, target: Path) -> None:
     target.write_bytes(data)
     os.chmod(target, stat.S_IMODE(info.st_mode))
     os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+def open_worker_file(path: Path, root: Path) -> int:
+    """Open for reading a file a worker may have planted; the caller closes it.
+
+    Below root (the run's workdir) every level is checked the way artifacts
+    are, so no link is followed at any depth. A path declared outside root is
+    the user's choice, so there only the file itself is checked, as a worker
+    log is. Raises OSError saying what is wrong with the file.
+    """
+    try:
+        parts = Path(os.path.abspath(path)).relative_to(root).parts
+    except ValueError:
+        parts = ()
+    try:
+        if not parts:
+            return open_worker_log(path, os.O_RDONLY)
+        with _artifact_open_checked(root, parts) as fd:
+            if os.fstat(fd).st_nlink != 1:
+                raise WorkerLogRefused("hard-linked")
+            return os.dup(fd)
+    except PermissionError as exc:
+        raise OSError("refused (unreadable)") from exc
+    except (OSError, ValueError) as exc:
+        raise OSError("refused (a link, or not a regular file)") from exc
+    except WorkerLogRefused as exc:
+        raise OSError(f"refused ({exc})") from exc
+
+
+def read_worker_file(path: Path, root: Path) -> bytes:
+    with os.fdopen(open_worker_file(path, root), "rb") as fh:
+        return fh.read()
+
+
+@contextlib.contextmanager
+def _worker_folder(path: Path, root: Path, *, create: bool):
+    """Hold path's folder open, entering no link below root, and yield a dir_fd for it."""
+    try:
+        parts = path.parent.relative_to(root).parts
+    except ValueError:
+        # Not under root: a log folder the user linked elsewhere, resolved before the run.
+        root, parts = path.parent, ()
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    with contextlib.ExitStack() as stack:
+        folder = os.open(root, flags)
+        stack.callback(os.close, folder)
+        for part in parts:
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=folder)
+            folder = os.open(part, flags | os.O_NOFOLLOW, dir_fd=folder)
+            stack.callback(os.close, folder)
+        yield folder
+
+
+def remove_worker_file(path: Path, root: Path) -> None:
+    """Remove what is at path, never what it links to. Raises OSError, also for a linked folder."""
+    with contextlib.suppress(FileNotFoundError):
+        if not NOFOLLOW_OPENS:
+            path.unlink()
+            return
+        with _worker_folder(path, root, create=False) as folder:
+            os.unlink(path.name, dir_fd=folder)
+
+
+def replace_worker_file(path: Path, data: bytes, root: Path) -> None:
+    """Write a host file into a folder workers can write.
+
+    Whatever a worker planted at path is removed, never followed, and data goes
+    to a file this call creates: one planted again in between is refused, and so
+    is a folder below root that is a link. Raises WorkerLogRefused.
+    """
+    try:
+        if not NOFOLLOW_OPENS:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            remove_worker_file(path, root)
+            fd = open_worker_log(path, WORKER_LOG_APPEND | os.O_EXCL)
+        else:
+            with _worker_folder(path, root, create=True) as folder:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path.name, dir_fd=folder)
+                fd = os.open(
+                    path.name, WORKER_LOG_APPEND | os.O_EXCL | WORKER_LOG_OPEN_FLAGS, 0o666, dir_fd=folder
+                )
+        with os.fdopen(fd, "ab") as fh:
+            fh.write(data)
+    except OSError as exc:
+        raise WorkerLogRefused(
+            "symlink" if exc.errno in (errno.ELOOP, errno.ENOTDIR) else "unwritable"
+        ) from exc
 
 
 def tail_lines(path: Path, line_count: int) -> list[str]:
@@ -15421,10 +15532,15 @@ def rerun_manifest(
 
     raw_manifest["tasks"] = selected_tasks
     raw_manifest["x-rerun-source-run-id"] = selected_run_id
-    target_path.write_text(
-        json.dumps(raw_manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    try:
+        # The manifest may sit in the workdir, where a worker could plant this name.
+        replace_worker_file(
+            target_path.parent.resolve() / target_path.name,
+            (json.dumps(raw_manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            target_path.parent.resolve(),
+        )
+    except WorkerLogRefused as exc:
+        raise ValueError(f"cannot write {target_path} ({exc})") from exc
     summary = ", ".join(
         f"{key} ({status})" for key, status in selected_statuses
     )

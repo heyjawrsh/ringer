@@ -117,10 +117,14 @@ class ProjectRootTests(unittest.TestCase):
 
     def test_unreadable_git_metadata_returns_project(self) -> None:
         _, worktree = self.worktree(commondir=True)
-        for error in (PermissionError("unreadable"), UnicodeError("invalid text")):
-            with self.subTest(error=error), patch.object(Path, "read_text", side_effect=error):
+        git_file = worktree / ".git"
+        for name, content, mode in (("unreadable", git_file.read_bytes(), 0), ("invalid text", b"gitdir: \xff\n", 0o600)):
+            with self.subTest(error=name):
+                git_file.write_bytes(content)
+                git_file.chmod(mode)
                 project_root_for.cache_clear()
                 self.assertEqual(str(worktree), project_root_for(str(worktree)))
+                git_file.chmod(0o600)
 
     def test_malformed_git_metadata_returns_project(self) -> None:
         _, worktree = self.worktree(commondir=True)
