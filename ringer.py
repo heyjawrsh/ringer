@@ -100,9 +100,10 @@ CSP_META_TAG = (
 # allow-same-origin keeps the page on the server's origin, so its links and its sibling
 # CSS, images, fonts and media are same-origin requests that pass hud_request_refusal;
 # an opaque origin made every one of them cross-site. With no script on the page,
-# nothing can use that origin to reach a data route. Every data route except /k/ needs
-# the token header, which a page cannot add; /k/ URLs are authorized by the artifact key
-# in the URL, which the page's own /k/ address already holds, and serve only artifacts.
+# nothing can use that origin to reach a data route. Run data under /api, /logs and
+# /artifacts needs the token header, which a page cannot add; /api/session needs a one-time
+# launch code; /k/ URLs are authorized by the artifact key in the URL, which the page's own
+# /k/ address already holds, and serve only artifacts.
 WORKER_ARTIFACT_CSP = (
     "sandbox allow-same-origin; default-src 'none'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; font-src 'self'; media-src 'self'"

@@ -277,11 +277,11 @@ Each Ringside start makes a new sign-in token, so a bare `http://127.0.0.1:8700`
 What changed with token sign-in, for anyone upgrading:
 
 - Scripts that read Ringside without the token header now get 401: add the header above.
-- JavaScript in a worker's page never runs, in a Ringside preview or in its own tab. Links and styling still work.
-- A worker's page opened in its own tab loads no external CSS, fonts or images (a CDN stylesheet, say), only files beside it. Ringside's preview still loads them.
+- JavaScript in a worker's page never runs, in a Ringside preview or in its own tab.
+- A worker's page opened in its own tab loads no external CSS, fonts or images (a CDN stylesheet, say): only inline styles, `data:` images and files Ringside serves. Links that open a new tab, and forms, do nothing there. Ringside's preview still loads external CSS and images.
 - The HUD a run starts in the background shows the runs and outputs of the config that started it (`--config`), until it stops.
 - A HUD self-update signs open browser tabs out (see Self-update below).
-- Ringside answers on a forwarded port (`ssh -L 9000:localhost:8700`) when the browser addresses it as `localhost` or `127.0.0.1`.
+- Ringside answers on a forwarded port (`ssh -L 9000:localhost:8700`) when the browser addresses it as `localhost` or `127.0.0.1`. The printed sign-in link names the HUD's own port: change it to the forwarded one (9000 here) before opening it.
 
 `./ringer.py hud` reuses an open Ringside tab when it has pinged the server within the last 15 seconds. Use `./ringer.py hud --force-open` to open a new tab anyway, or set `reuse_open_tab = false` under `[hud]` in your config to always open one.
 
