@@ -100,8 +100,9 @@ CSP_META_TAG = (
 # allow-same-origin keeps the page on the server's origin, so its links and its sibling
 # CSS, images, fonts and media are same-origin requests that pass hud_request_refusal;
 # an opaque origin made every one of them cross-site. With no script on the page,
-# nothing can use that origin to reach a data route, and each such request still
-# needs the token header, which a page cannot add.
+# nothing can use that origin to reach a data route. Every data route except /k/ needs
+# the token header, which a page cannot add; /k/ URLs are authorized by the artifact key
+# in the URL, which the page's own /k/ address already holds, and serve only artifacts.
 WORKER_ARTIFACT_CSP = (
     "sandbox allow-same-origin; default-src 'none'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; font-src 'self'; media-src 'self'"
@@ -5744,7 +5745,10 @@ def hud_request_refusal(handler):
     host = hosts[0].lower()
     path = handler.hud_target.path
     data_route = path != "/" if handler.hud_all_paths else path.startswith(("/api", "/logs", "/artifacts", "/k/"))
-    # The native webview is a cross-site caller by design; a web page cannot send its Origin.
+    # The native webview is a cross-site caller by design, so its Origin skips these browser
+    # checks. A page cannot forge Origin, but a local server on port 80 or 443 can serve a page
+    # at http(s)://tauri.localhost, which then sends it. That page still needs the token header
+    # (the artifact key under /k/) for data and a launch code for /api/session.
     if data_route and not (origins and origins[0] in HUD_NATIVE_ORIGINS):
         if origins and origins[0] != f"http://{host}":
             return HTTPStatus.FORBIDDEN
@@ -5841,7 +5845,9 @@ def hud_token_path(port: int) -> Path:
 
     Keyed to the port, not the state dir. A client reads the file for the exact port it is
     about to call, so it finds the running HUD's token whatever config started that HUD, and
-    a server squatting a port no HUD of ours bound is never sent a token.
+    sends no token to a port with no file. A HUD that exits without its cleanup (SIGKILL,
+    SIGHUP) leaves its file, so a server that later binds that port can be sent that dead
+    token; no later HUD accepts it, since each start makes a new one.
     """
     return ringer_home() / f"{HUD_TOKEN_FILENAME}-{port}"
 

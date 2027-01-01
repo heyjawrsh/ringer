@@ -274,6 +274,15 @@ Ringside is a local web page — no install, no account, nothing leaves your mac
 
 Each Ringside start makes a new sign-in token, so a bare `http://127.0.0.1:8700` tab or a bookmark shows "signed out": open a signed-in tab with `./ringer.py hud`, or click the one-time link a terminal prints. Scripts that read `/api/*`, `/logs` or `/artifacts` send the header `X-Ringside-Token: $(cat ~/.ringer/hud-token-8700)`, with your HUD port in the name (the folder is `$RINGER_HOME` when that is set).
 
+What changed with token sign-in, for anyone upgrading:
+
+- Scripts that read Ringside without the token header now get 401: add the header above.
+- JavaScript in a worker's page never runs, in a Ringside preview or in its own tab. Links and styling still work.
+- A worker's page opened in its own tab loads no external CSS, fonts or images (a CDN stylesheet, say), only files beside it. Ringside's preview still loads them.
+- The HUD a run starts in the background shows the runs and outputs of the config that started it (`--config`), until it stops.
+- A HUD self-update signs open browser tabs out (see Self-update below).
+- Ringside answers on a forwarded port (`ssh -L 9000:localhost:8700`) when the browser addresses it as `localhost` or `127.0.0.1`.
+
 `./ringer.py hud` reuses an open Ringside tab when it has pinged the server within the last 15 seconds. Use `./ringer.py hud --force-open` to open a new tab anyway, or set `reuse_open_tab = false` under `[hud]` in your config to always open one.
 
 **Live runs** shows every swarm, its progress, and a searchable task table. Select a task to inspect its brief, model, harness, attempts, last executed check and raw worker log. A failed check stays visible while its task retries; stopped workers are marked explicitly. **Outputs** keeps each run's result and saved versions together, with a live preview and access to its folder. **Models** shows first-try pass rates alongside task/attempt counts, task-type filtering and a low-sample warning. Expand all signals for the full scoreboard and judgment notes. Compact view keeps live runs and runs needing attention in a small window.
