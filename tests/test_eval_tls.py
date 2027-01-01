@@ -14,7 +14,14 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ringer
-from ringer import EvalConfig, EvalLogger, EvalServerUnverified, PostgresEvalConfig, load_eval_config
+from ringer import (
+    EvalConfig,
+    EvalLogger,
+    EvalServerUnverified,
+    EvalServerWithoutTls,
+    PostgresEvalConfig,
+    load_eval_config,
+)
 
 
 STAND_IN = '''
@@ -60,17 +67,38 @@ BASE_CALL = {
     "gssencmode": "disable",
 }
 
+# Real messages from the libpq 18 that psycopg[binary] 3.3.11 bundles, captured against
+# Postgres 17 containers, except the client-certificate line, which is not captured.
 VERIFY_FAILURES = (
-    'connection to server at "127.0.0.1", port 5432 failed: SSL error: certificate verify failed',
-    'connection to server at "127.0.0.1", port 5432 failed: '
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
+    "SSL error: certificate verify failed",
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
     'server certificate for "wrong.example" does not match host name "localhost"',
-    "server does not support SSL, but SSL was required",
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
+    'root certificate file "/certs/nope.crt" does not exist\nEither provide the file, use the '
+    "system's trusted roots with sslrootcert=system, or change sslmode to disable server "
+    "certificate verification.",
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
+    'could not read root certificate file "/certs/garbage.crt": no certificate or crl found',
 )
 
+NO_TLS_FAILURE = (
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
+    "server does not support SSL, but SSL was required"
+)
+
+# Errors a server sends after it was verified, and failures before any TLS: none
+# is a verification failure, so each keeps the JSONL fallback.
 OTHER_FAILURES = (
-    'connection to server at "127.0.0.1", port 5432 failed: Connection refused',
-    'connection to server at "127.0.0.1", port 5432 failed: '
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: Connection refused'
+    "\n\tIs the server running on that host and accepting TCP/IP connections?",
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
     'FATAL:  password authentication failed for user "test-user"',
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
+    'FATAL:  no pg_hba.conf entry for host "172.17.0.1", user "test-user", database "test-db", '
+    "SSL encryption",
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
+    "FATAL:  connection requires a valid client certificate",
 )
 
 
@@ -296,9 +324,28 @@ class EvalTLSTests(StandInPsycopg):
                 self.assertEqual(stderr.count("ringer.py: warning: verify_server = false"), 1)
                 self.assertIn("server is not verified", stderr)
 
+    def test_server_without_tls_stops_without_suggesting_a_root_file_or_the_opt_out(self):
+        case, _, env_file = self.new_case(
+            overrides={"SUPABASE_DB_SSLROOTCERT": None}, failure=RuntimeError(NO_TLS_FAILURE)
+        )
+        with self.assertRaises(EvalServerWithoutTls) as stopped:
+            self.open_logger(case, env_file)
+        self.assertFalse((case / "out").exists(), "a stopped run writes no eval row")
+        self.assert_verified_call(str(self.system_bundle))
+        message = str(stopped.exception)
+        self.assertIn("does not offer TLS", message)
+        self.assertIn("will not send it the password in cleartext; no worker was started", message)
+        self.assertIn(f"Reason: {NO_TLS_FAILURE}", message)
+        self.assertIn("enable TLS on the Postgres server", message)
+        self.assertIn('[eval] in your ringer config:\n    backend = "jsonl"', message)
+        self.assertNotIn("SUPABASE_DB_SSLROOTCERT", message)
+        self.assertNotIn("verify_server", message)
+
     def test_opt_out_falls_back_rather_than_stopping_on_a_tls_failure(self):
-        _, rows, _ = self.run_case(verify_server=False, failure=RuntimeError(VERIFY_FAILURES[2]))
-        self.assert_fallback(rows, f"Supabase connect failed: {VERIFY_FAILURES[2]}")
+        for failure in (*VERIFY_FAILURES, NO_TLS_FAILURE):
+            with self.subTest(failure=failure):
+                _, rows, _ = self.run_case(verify_server=False, failure=RuntimeError(failure))
+                self.assert_fallback(rows, f"Supabase connect failed: {failure}")
 
     def test_dropped_connection_mid_run_warns_once_and_keeps_rows_in_jsonl(self):
         case, cert, env_file = self.new_case()

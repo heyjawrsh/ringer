@@ -6391,11 +6391,18 @@ class Dashboard:
 
 
 # libpq reports a failed connection only as text (no SQLSTATE), so its words are
-# the one signal that the server could not be verified: a bad chain ("certificate
-# verify failed"), a wrong host ("server certificate for ... does not match host
-# name"), a missing root file ("root certificate file ... does not exist") and a
-# server without TLS ("server does not support SSL").
-EVAL_SERVER_UNVERIFIED_MARKERS = ("certificate", "SSL")
+# the one signal that the server could not be verified: a bad chain ("SSL error:
+# certificate verify failed"), a wrong host ("server certificate for ... does not
+# match host name"), and a root file that is missing or holds no certificate
+# ("root certificate file ... does not exist", "could not read root certificate
+# file"). Broader words such as "SSL" or "certificate" would also match errors a
+# server sends after it was verified ("no pg_hba.conf entry for host ..., SSL
+# encryption", "connection requires a valid client certificate"), which are not
+# verification failures and keep the JSONL fallback.
+EVAL_SERVER_UNVERIFIED_MARKERS = ("certificate verify failed", "server certificate", "root certificate", "SSL error")
+# A server that offers no TLS cannot be verified either, but the root-file fix and
+# the opt-out do not apply to it, so it stops with its own message.
+EVAL_SERVER_WITHOUT_TLS_MARKER = "server does not support SSL"
 
 
 class EvalServerUnverified(Exception):
@@ -6412,6 +6419,20 @@ class EvalServerUnverified(Exception):
             "  Or connect encrypted but unverified (anyone on the network path can then "
             "impersonate the server) with this line under [eval.postgres] in your ringer config:\n"
             "    verify_server = false"
+        )
+
+
+class EvalServerWithoutTls(Exception):
+    """The eval database server offers no TLS, so the run stops before any worker."""
+
+    def __init__(self, *, reason: str) -> None:
+        super().__init__(
+            "the eval database server does not offer TLS, so it cannot be verified and ringer "
+            "will not send it the password in cleartext; no worker was started.\n"
+            f"  Reason: {reason}\n"
+            "  Fix: enable TLS on the Postgres server (ssl = on), or stop logging to Postgres "
+            "with this line under [eval] in your ringer config:\n"
+            '    backend = "jsonl"'
         )
 
 
@@ -6522,6 +6543,8 @@ class EvalLogger:
                 **tls,
             )
         except Exception as exc:
+            if postgres.verify_server and EVAL_SERVER_WITHOUT_TLS_MARKER in str(exc):
+                raise EvalServerWithoutTls(reason=str(exc)) from exc
             if postgres.verify_server and any(marker in str(exc) for marker in EVAL_SERVER_UNVERIFIED_MARKERS):
                 raise EvalServerUnverified(
                     reason=str(exc), root_cert=tls["sslrootcert"], env_file=postgres.env_file
