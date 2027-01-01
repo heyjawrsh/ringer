@@ -328,6 +328,9 @@ class ForkLogTests(unittest.TestCase):
         # Done with the worker, after at most the reader's 5 s grace; not at the 20 s timeout.
         self.assertLess(time.monotonic() - started, 12)
         self.assertEqual((runtime.final_verdict, runtime.tokens), ("PASS", 12))
+        log = runtime.log_path.read_text()
+        self.assertIn("\ntokens used 12\n", log)
+        self.assertTrue(log.endswith("[ringer.py] attempt 1 exited rc=0\n"))
 
     def test_the_identity_line_is_written_for_an_honest_failure(self) -> None:
         runner, runtime = self.runner("print('model: other')", model="expected", check="echo 'FAIL: no'; exit 1")
