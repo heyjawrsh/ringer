@@ -15,6 +15,7 @@ import json
 import mimetypes
 import os
 import re
+import select
 import shlex
 import signal
 import shutil
@@ -12081,6 +12082,7 @@ class RingerRunner:
             return WorkerResult(returncode=None, timed_out=False, tokens=None, error=str(exc))
         async with AsyncFileCloser(log_fh):
             master_fd: int | None = None
+            slave_fd: int | None = None
             try:
                 child_env = os.environ.copy()
                 child_env["TERM"] = "dumb"
@@ -12088,24 +12090,23 @@ class RingerRunner:
                     import pty
 
                     master_fd, slave_fd = pty.openpty()
-                    try:
-                        proc = await asyncio.create_subprocess_exec(
-                            *cmd,
-                            cwd=str(runtime.taskdir),
-                            stdin=asyncio.subprocess.DEVNULL,
-                            stdout=slave_fd,
-                            stderr=slave_fd,
-                            start_new_session=True,
-                            env=child_env,
-                        )
-                    finally:
-                        with contextlib.suppress(OSError):
-                            os.close(slave_fd)
-                except Exception:
-                    if master_fd is not None:
-                        with contextlib.suppress(OSError):
-                            os.close(master_fd)
-                        master_fd = None
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        cwd=str(runtime.taskdir),
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=slave_fd,
+                        stderr=slave_fd,
+                        start_new_session=True,
+                        env=child_env,
+                    )
+                except BaseException as exc:
+                    for fd in (master_fd, slave_fd):
+                        if fd is not None:
+                            with contextlib.suppress(OSError):
+                                os.close(fd)
+                    master_fd = slave_fd = None
+                    if not isinstance(exc, Exception):
+                        raise
                     proc = await asyncio.create_subprocess_exec(
                         *cmd,
                         cwd=str(runtime.taskdir),
@@ -12148,7 +12149,17 @@ class RingerRunner:
                         kill_process_group(proc)
                         await proc.wait()
                 try:
-                    await asyncio.wait_for(reader, timeout=5)
+                    async with asyncio.timeout(5):
+                        if master_fd is not None and slave_fd is not None:
+                            # macOS drops unread output when the last slave handle
+                            # closes, so keep ours until the reader has it all.
+                            unread = select.poll()
+                            unread.register(master_fd, select.POLLIN)
+                            while not reader.done() and unread.poll(0):
+                                await asyncio.sleep(0.01)
+                            os.close(slave_fd)
+                            slave_fd = None
+                        await reader
                 except asyncio.TimeoutError:
                     reader.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -12158,6 +12169,10 @@ class RingerRunner:
                     reader.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await reader
+                # Only after the reader closed the master: on macOS, closing the
+                # last slave handle over unread output blocks the event loop.
+                if slave_fd is not None:
+                    os.close(slave_fd)
                 # A live process remains registered for kill_all_workers(), which
                 # owns cancellation cleanup.  Completed workers can be released
                 # here on the ordinary and timeout paths.
