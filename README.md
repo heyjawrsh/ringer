@@ -292,7 +292,7 @@ An automatic update applies only when the checkout containing `ringer.py` is on 
 
 Ringer never creates a merge commit, never rebases, never stashes or deletes changes, and never updates a dirty tracked tree. Regular commands do not update in the middle of a run: their only check happens at process start before dispatch.
 
-The persistent `hud` command is the exception for long-running code. It checks on the configured interval and restarts itself after an ff-only update. It also restarts when the checkout's on-disk HEAD changes after a manual pull. Before restarting it closes the HTTP server, whose socket is configured for immediate reuse. If an update is available but blocked, Ringside keeps serving the running code and shows the reason in a dismissible banner.
+The persistent `hud` command is the exception for long-running code. It checks on the configured interval and restarts itself after an ff-only update. It also restarts when the checkout's on-disk HEAD changes after a manual pull. Before restarting it closes the HTTP server, whose socket is configured for immediate reuse. The restarted HUD makes a new sign-in token, so open browser tabs show "signed out" after a HUD update: open a signed-in tab again with `./ringer.py hud`. The native app reads the new token itself. If an update is available but blocked, Ringside keeps serving the running code and shows the reason in a dismissible banner.
 
 Disable automatic checks for one invocation with `--no-self-update`, for an environment or service with `RINGER_NO_SELF_UPDATE=1`, or permanently in config:
 

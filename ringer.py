@@ -5767,8 +5767,6 @@ def stop_serving(httpd: ThreadingHTTPServer | None, thread: threading.Thread | N
 
 RINGSIDE_TOKEN_HEADER = "X-Ringside-Token"
 HUD_TOKEN_FILENAME = "hud-token"
-# Set only by the HUD's self-update re-exec, so the new process keeps the open tabs signed in.
-HUD_KEEP_TOKEN_ENV = "RINGER_HUD_KEEP_TOKEN"
 LAUNCH_CODE_SECONDS = 120
 SESSION_BODY_LIMIT = 4096
 RINGSIDE_SIGNED_OUT = "Ringside token required: run `ringer.py hud` to open a signed-in tab.\n"
@@ -5788,8 +5786,8 @@ class LocalServerAccess:
     because an iframe or a link cannot add a header.
     """
 
-    def __init__(self, token: str | None = None) -> None:
-        self.token = token or secrets.token_urlsafe(32)
+    def __init__(self) -> None:
+        self.token = secrets.token_urlsafe(32)
         self.artifact_key = hmac.new(
             self.token.encode("utf-8"), b"ringside-artifacts", hashlib.sha256
         ).hexdigest()
@@ -5984,12 +5982,11 @@ class PersistentHudServer:
         preferred_port: int = DEFAULT_HUD_PORT,
         *,
         open_viewer: bool = True,
-        token: str | None = None,
     ) -> None:
         self.state_dir = state_dir
         self.preferred_port = preferred_port
         self.open_viewer = open_viewer
-        self.access = LocalServerAccess(token)
+        self.access = LocalServerAccess()
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
         self.port: int | None = None
@@ -6206,13 +6203,12 @@ class PersistentHudServer:
     def start_background(self) -> int:
         return self.start()
 
-    def stop(self, *, keep_token: bool = False) -> None:
-        """Stop serving; keep_token leaves the token file for a self-update re-exec to reuse."""
+    def stop(self) -> None:
         stop_serving(self.httpd, self.thread)
         if self.port is None:
             return
         # Another HUD may have bound this port since; its file is not ours to remove.
-        if not keep_token and read_hud_token(self.port) == self.access.token:
+        if read_hud_token(self.port) == self.access.token:
             with contextlib.suppress(OSError):
                 hud_token_path(self.port).unlink()
         remove_launch_pages(self.port)
@@ -11423,10 +11419,11 @@ def start_hud_update_maintenance(
                 disk_head = current_repo_head(repo, runner=runner)
                 if not hud_should_restart(recorded_running_head, disk_head, result):
                     continue
-                server.stop(keep_token=True)
+                # The re-exec'd HUD starts with a new token and open tabs sign in again. Reusing
+                # this token would send it to whatever binds the port while it is free.
+                server.stop()
                 next_env = dict(env)
                 next_env["RINGER_SELF_UPDATED"] = "1"
-                next_env[HUD_KEEP_TOKEN_ENV] = "1"
                 execve(
                     sys.executable,
                     [sys.executable, str(script), *invocation[1:]],
@@ -11508,8 +11505,6 @@ def run_persistent_hud(
     config: AppConfig, *, port: int | None, open_viewer: bool, force_open: bool = False,
 ) -> int:
     chosen_port = port if port is not None else config.hud_port
-    # Popped so nothing this HUD starts inherits it.
-    keep_token = os.environ.pop(HUD_KEEP_TOKEN_ENV, None) == "1"
     if hud_is_alive(chosen_port):
         url = f"http://127.0.0.1:{chosen_port}"
         if open_viewer and not force_open and config.reuse_open_tab and hud_has_recent_viewer(chosen_port):
@@ -11526,7 +11521,6 @@ def run_persistent_hud(
         config.state_dir,
         preferred_port=chosen_port,
         open_viewer=open_viewer,
-        token=read_hud_token(chosen_port) if keep_token else None,
     )
     server.model_log_path = config.eval.jsonl_path
     server.default_model_log_path = config.eval.jsonl_path

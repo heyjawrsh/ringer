@@ -13,6 +13,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -155,12 +157,7 @@ class TokenFileTests(InMemoryServersCase):
         self.hud.stop()
         self.assertFalse(self.path.exists())
 
-    def test_stop_keeps_the_file_for_self_update_and_never_removes_another_huds(self):
-        self.hud.stop(keep_token=True)
-        self.assertEqual(ringer.read_hud_token(self.hud.port), self.hud.access.token)
-        reused = ringer.PersistentHudServer(self.root, preferred_port=0, open_viewer=False,
-                                            token=ringer.read_hud_token(self.hud.port))
-        self.assertEqual(reused.access.artifact_key, self.hud.access.artifact_key)
+    def test_stop_never_removes_another_huds_token_file(self):
         ringer.write_private_file(self.path, "another-hud")
         self.hud.stop()
         self.assertEqual(ringer.read_hud_token(self.hud.port), "another-hud")
@@ -679,44 +676,77 @@ class PortKeyedTokenTests(unittest.TestCase):
         self.assertEqual([token for _method, _path, token in handler.seen if token], [])
 
 
+def get_status(port, token):
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/runs", headers={ringer.RINGSIDE_TOKEN_HEADER: token}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
 class SelfUpdateTokenTests(unittest.TestCase):
-    def test_self_update_re_exec_keeps_the_token_for_the_open_tabs(self):
+    def test_self_update_signs_tabs_out_so_a_port_squatter_in_the_gap_gets_no_valid_token(self):
         with tempfile.TemporaryDirectory() as temp:
-            repo = Path(temp)
-            (repo / ".git").mkdir()
-            config = ringer.dataclass_replace(hud_config(repo), update=ringer.UpdateConfig(auto=False, check_interval_s=0))
-            server = mock.Mock()
+            root = Path(temp)
+            isolate_home(self, root)
+            (root / ".git").mkdir()
+            config = ringer.dataclass_replace(hud_config(root), update=ringer.UpdateConfig(auto=False, check_interval_s=0))
+            old = ringer.PersistentHudServer(config.state_dir, preferred_port=0, open_viewer=False)
+            with contextlib.redirect_stdout(io.StringIO()):
+                port = old.start()
+            self.addCleanup(old.stop)
+            old_token = old.access.token
+            gap = {}
             reexec = threading.Event()
-            calls = []
+
+            def execve(_executable, _argv, env):
+                # The port is free here, as it is until the re-exec'd HUD binds it.
+                gap["env"] = env
+                gap["token_file"] = ringer.read_hud_token(port)
+                squatter = socket.socket()
+                squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                squatter.bind(("127.0.0.1", port))
+                squatter.listen(1)
+                def poll():  # an open tab's poll; the squatter closes without answering
+                    with contextlib.suppress(OSError):
+                        get_status(port, old_token)
+
+                tab = threading.Thread(target=poll)
+                tab.start()
+                connection, _ = squatter.accept()
+                gap["request"] = connection.recv(65536).decode("latin-1")
+                connection.close()
+                squatter.close()
+                tab.join()
+                reexec.set()
+
             runner = mock.Mock(return_value=mock.Mock(returncode=0, stdout="new-head"))
             with mock.patch.object(ringer.shutil, "which", return_value="/usr/bin/git"):
                 ringer.start_hud_update_maintenance(
-                    config, server, recorded_running_head="old-head", argv=["ringer.py", "hud"],
-                    repo_dir=repo, script_path=repo / "ringer.py", runner=runner,
-                    execve=lambda *args: (calls.append(args), reexec.set()), environ={},
+                    config, old, recorded_running_head="old-head", argv=["ringer.py", "hud"],
+                    repo_dir=root, script_path=root / "ringer.py", runner=runner,
+                    execve=execve, environ={},
                 )
-                self.assertTrue(reexec.wait(5))
-        server.stop.assert_called_once_with(keep_token=True)
-        self.assertEqual(calls[0][2][ringer.HUD_KEEP_TOKEN_ENV], "1")
+                self.assertTrue(reexec.wait(10))
+            self.assertIsNone(gap["token_file"])
+            # The squatter did receive the old token, so the 401 below is the check that matters.
+            self.assertIn(f"{ringer.RINGSIDE_TOKEN_HEADER}: {old_token}", gap["request"])
 
-    def test_hud_reuses_the_token_only_when_asked_and_does_not_pass_the_switch_on(self):
-        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"RINGER_HOME": temp}):
-            config = hud_config(Path(temp))
-            # Started with --port on another port than the config's: reuse that port's token, not the config port's.
-            port = config.hud_port + 1
-            ringer.write_private_file(ringer.hud_token_path(port), "kept")
-            ringer.write_private_file(ringer.hud_token_path(config.hud_port), "config-port-hud")
-            for env, expected in (({ringer.HUD_KEEP_TOKEN_ENV: "1"}, "kept"), ({}, None)):
-                with self.subTest(env=env), mock.patch.dict(os.environ, env), \
-                        mock.patch.object(ringer, "hud_is_alive", return_value=False), \
-                        mock.patch.object(ringer, "PersistentHudServer") as server_class, \
-                        mock.patch.object(ringer, "start_hud_update_maintenance"), \
-                        mock.patch.object(ringer.time, "sleep", side_effect=KeyboardInterrupt), \
-                        contextlib.redirect_stdout(io.StringIO()):
-                    ringer.run_persistent_hud(config, port=port, open_viewer=False)
-                    self.assertNotIn(ringer.HUD_KEEP_TOKEN_ENV, os.environ)
-                self.assertEqual(server_class.call_args.kwargs["token"], expected)
-                self.assertEqual(server_class.call_args.kwargs["preferred_port"], port)
+            statuses = {}
+
+            def check_new_hud(_config, server, **_kwargs):
+                statuses["old"] = get_status(port, old_token)
+                statuses["new"] = get_status(port, server.access.token)
+                raise KeyboardInterrupt
+
+            with mock.patch.dict(os.environ, gap["env"]), \
+                    mock.patch.object(ringer, "start_hud_update_maintenance", side_effect=check_new_hud), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                ringer.run_persistent_hud(config, port=port, open_viewer=False)
+            self.assertEqual(statuses, {"old": 401, "new": 200})
 
 
 if __name__ == "__main__":
