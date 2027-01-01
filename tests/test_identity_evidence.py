@@ -158,6 +158,7 @@ access = "OpenRouter API"
         runtime.last_worker_command = ["codex", "exec", "-m", "gpt-5.6-sol"]
         verify = VerifyResult(True, 0, False, "ok")
         for worker in workers:
+            runner._append_identity_line(runtime, worker)
             runner._log_attempt(runtime, runtime.task.spec, False, worker, verify, "PASS", 10)
         return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
 
