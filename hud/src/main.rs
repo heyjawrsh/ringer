@@ -74,8 +74,10 @@ fn hud_server_url() -> String {
 }
 
 /// The per-start token of the HUD bound to hud_port(), which every HUD data request must carry.
-/// Like ringer.py's hud_token_path, the file is keyed to the port this app calls, so a server
-/// squatting that port is never sent another HUD's token.
+/// Like ringer.py's hud_token_path, the file is keyed to the port this app calls, so it finds
+/// the running HUD's token and sends none to a port with no file. A HUD that exits without its
+/// cleanup (SIGKILL, SIGHUP) leaves its file, so a server that later binds that port can be sent
+/// that dead token; no later HUD accepts it, since each start makes a new one.
 #[tauri::command]
 fn hud_token() -> Result<String, String> {
     let path = ringer_home().join(format!("hud-token-{}", hud_port()));

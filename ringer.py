@@ -11430,8 +11430,9 @@ def start_hud_update_maintenance(
                 disk_head = current_repo_head(repo, runner=runner)
                 if not hud_should_restart(recorded_running_head, disk_head, result):
                     continue
-                # The re-exec'd HUD starts with a new token and open tabs sign in again. Reusing
-                # this token would send it to whatever binds the port while it is free.
+                # The re-exec'd HUD starts with a new token and open tabs sign in again. An open
+                # tab can still send this token to whatever binds the port while it is free, but
+                # a new token means a token captured that way is never accepted afterwards.
                 server.stop()
                 next_env = dict(env)
                 next_env["RINGER_SELF_UPDATED"] = "1"
