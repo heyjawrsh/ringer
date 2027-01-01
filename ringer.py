@@ -5720,7 +5720,12 @@ def serve_artifact_path(handler: BaseHTTPRequestHandler, artifact_root: Path, pa
     return True
 
 
-def hud_request_refusal(handler, port):
+# Any port: a forwarded port (ssh -L 9000:localhost:8700) reaches the server with the browser's
+# port in Host. DNS rebinding is refused by the name, so the port carries no protection.
+LOOPBACK_HOST = re.compile(r"(127\.0\.0\.1|localhost)(:[1-9][0-9]{0,4})?", re.IGNORECASE)
+
+
+def hud_request_refusal(handler):
     """Validate the original target and browser headers before method dispatch."""
     # BaseHTTPRequestHandler collapses leading // in self.path. Inspect the
     # request line so network-path targets cannot become trusted local routes.
@@ -5733,11 +5738,10 @@ def hud_request_refusal(handler, port):
     sites = handler.headers.get_all("Sec-Fetch-Site", [])
     if len(hosts) != 1 or len(origins) > 1 or len(sites) > 1:
         return HTTPStatus.FORBIDDEN
-    host = hosts[0]
-    if host.lower() == f"localhost:{port}":
-        host = f"localhost:{port}"
-    if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+    if not LOOPBACK_HOST.fullmatch(hosts[0]):
         return HTTPStatus.FORBIDDEN
+    # A browser sends Origin in lowercase, so a same-origin request matches the lowercased Host.
+    host = hosts[0].lower()
     path = handler.hud_target.path
     data_route = path != "/" if handler.hud_all_paths else path.startswith(("/api", "/logs", "/artifacts", "/k/"))
     # The native webview is a cross-site caller by design; a web page cannot send its Origin.
@@ -5885,7 +5889,7 @@ class LocalServerHandler(BaseHTTPRequestHandler):
     def parse_request(self) -> bool:
         if not super().parse_request():
             return False
-        refusal = hud_request_refusal(self, self.server.server_address[1])
+        refusal = hud_request_refusal(self)
         if refusal is None:
             return True
         self.close_connection = True

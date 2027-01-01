@@ -133,13 +133,34 @@ class HudOriginTests(InMemoryServersCase):
                    [("Host", host), ("Sec-Fetch-Site", "none"), ("Sec-Fetch-Site", "none")]]
             bad.extend([("Host", value)] for value in (
                 f"evil.example:{server.port}", f"[::1]:{server.port}", f"localhost.:{server.port}",
-                f"user@localhost:{server.port}", "localhost", "127.0.0.1", f"localhost:0{server.port}",
-                f"localhost:{server.port + 1}", f"127.1:{server.port}"))
+                f"user@localhost:{server.port}", f"localhost:0{server.port}", f"127.1:{server.port}",
+                f"localhost.evil.example:{server.port}", "localhost:9000@evil.example", "localhost:x",
+                "localhost:", "localhost:123456", f"localhost:{server.port} evil.example"))
             for headers in bad:
                 for method in ("GET", "HEAD", "POST", "OPTIONS", "PUT", "PATCH", "TRACE", "CONNECT"):
                     for path in ("/", data):
                         with self.subTest(headers=headers, method=method, path=path):
                             self.assert_refused(server, method, path, headers)
+
+    def test_a_forwarded_port_is_served_when_the_origin_matches_the_request_host(self):
+        # ssh -L 9000:localhost:8700: the browser sends its own port in Host and Origin.
+        for server, data in self.servers:
+            for host in ("localhost:9000", "127.0.0.1:9000", "LOCALHOST:9000", "localhost"):
+                for extra in ([], [("Origin", f"http://{host.lower()}"), ("Sec-Fetch-Site", "same-origin")]):
+                    with self.subTest(server=type(server).__name__, host=host, extra=extra):
+                        status, body = self.request(server, "GET", data, [("Host", host), self.token(server)] + extra)
+                        self.assertEqual(status, 200)
+                        self.assertIn(b"private-run", body)
+
+    def test_a_forwarded_port_still_refuses_a_cross_site_origin(self):
+        for server, data in self.servers:
+            host = "localhost:9000"
+            for origin in ("http://evil.example", f"http://localhost:{server.port}", "http://127.0.0.1:9000",
+                           "http://localhost:3000"):
+                with self.subTest(server=type(server).__name__, origin=origin):
+                    self.assert_refused(server, "GET", data, [("Host", host), ("Origin", origin), self.token(server)])
+            self.assert_refused(server, "GET", data, [("Host", f"localhost:{server.port}"),
+                                                      ("Origin", "http://localhost:3000"), self.token(server)])
 
     def test_non_origin_targets_never_reach_routes(self):
         for server, data in self.servers:
