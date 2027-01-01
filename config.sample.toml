@@ -55,6 +55,7 @@ jsonl_path = "~/.ringer/runs.jsonl"
 # SUPABASE_DB_PASSWORD, SUPABASE_DB_NAME.
 # [eval.postgres]
 # env_file = "~/.supabase.env"
+# SUPABASE_DB_SSLROOTCERT is also required: path to the server's root certificate file.
 
 [engines.codex]
 # Public default resolves this with shutil.which("codex"). Set an absolute path

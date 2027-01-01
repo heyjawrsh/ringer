@@ -6435,10 +6435,15 @@ class EvalLogger:
             "SUPABASE_DB_USER",
             "SUPABASE_DB_PASSWORD",
             "SUPABASE_DB_NAME",
+            "SUPABASE_DB_SSLROOTCERT",
         ]
         missing = [key for key in required if not creds.get(key)]
         if missing:
             self._fallback_reason = f"missing Supabase env keys: {', '.join(missing)}"
+            return
+        root_cert = creds["SUPABASE_DB_SSLROOTCERT"]
+        if not Path(root_cert).is_file():
+            self._fallback_reason = f"Supabase root certificate not found: {root_cert}"
             return
         try:
             self._conn = psycopg.connect(
@@ -6449,6 +6454,10 @@ class EvalLogger:
                 dbname=creds["SUPABASE_DB_NAME"],
                 autocommit=True,
                 connect_timeout=5,
+                sslmode="verify-full",
+                sslrootcert=root_cert,
+                require_auth="scram-sha-256",
+                gssencmode="disable",
             )
         except Exception as exc:
             self._fallback_reason = f"Supabase connect failed: {exc}"
