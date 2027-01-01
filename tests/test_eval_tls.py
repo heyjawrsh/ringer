@@ -17,6 +17,7 @@ import ringer
 from ringer import (
     EvalConfig,
     EvalLogger,
+    EvalServerHostMismatch,
     EvalServerUnverified,
     EvalServerWithoutTls,
     PostgresEvalConfig,
@@ -68,12 +69,12 @@ BASE_CALL = {
 }
 
 # Real messages from the libpq 18 that psycopg[binary] 3.3.11 bundles, captured against
-# Postgres 17 containers, except the client-certificate line, which is not captured.
+# Postgres 17 containers and stand-in servers (only the port is changed).
 VERIFY_FAILURES = (
     'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
     "SSL error: certificate verify failed",
     'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
-    'server certificate for "wrong.example" does not match host name "localhost"',
+    "could not get server's host name from server certificate",
     'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
     'root certificate file "/certs/nope.crt" does not exist\nEither provide the file, use the '
     "system's trusted roots with sslrootcert=system, or change sslmode to disable server "
@@ -82,13 +83,23 @@ VERIFY_FAILURES = (
     'could not read root certificate file "/certs/garbage.crt": no certificate or crl found',
 )
 
+# Each with the host name the certificate names, which the stop message quotes.
+HOST_MISMATCH_FAILURES = (
+    ('connection failed: connection to server at "127.0.0.1", port 5432 failed: '
+     'server certificate for "wrong.example" does not match host name "localhost"', "wrong.example"),
+    ('connection failed: connection to server at "127.0.0.1", port 5432 failed: '
+     'server certificate for "localhost" (and 1 other name) does not match host name "127.0.0.1"',
+     "localhost"),
+)
+
 NO_TLS_FAILURE = (
     'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
     "server does not support SSL, but SSL was required"
 )
 
-# Errors a server sends after it was verified, and failures before any TLS: none
-# is a verification failure, so each keeps the JSONL fallback.
+# Errors a server sends after it was verified (including a rejected client
+# certificate), failures before any TLS, a dropped handshake and a service that is
+# not Postgres: none is a verification failure, so each keeps the JSONL fallback.
 OTHER_FAILURES = (
     'connection failed: connection to server at "127.0.0.1", port 5432 failed: Connection refused'
     "\n\tIs the server running on that host and accepting TCP/IP connections?",
@@ -99,6 +110,12 @@ OTHER_FAILURES = (
     "SSL encryption",
     'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
     "FATAL:  connection requires a valid client certificate",
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
+    "SSL error: tlsv1 alert unknown ca",
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
+    "SSL error: unexpected eof while reading",
+    'connection failed: connection to server at "127.0.0.1", port 5432 failed: '
+    "SSL error: wrong version number",
 )
 
 
@@ -207,9 +224,9 @@ class EvalTLSTests(StandInPsycopg):
         rows, log_stderr = self.log_rows(logger, case, [self.row])
         return cert, rows, open_stderr + log_stderr
 
-    def stopped_case(self, kind="file", overrides=None, failure=None):
+    def stopped_case(self, kind="file", overrides=None, failure=None, stop=EvalServerUnverified):
         case, cert, env_file = self.new_case(kind, overrides, failure)
-        with self.assertRaises(EvalServerUnverified) as stopped:
+        with self.assertRaises(stop) as stopped:
             self.open_logger(case, env_file)
         self.assertFalse((case / "out").exists(), "a stopped run writes no eval row")
         return cert, env_file, str(stopped.exception)
@@ -243,6 +260,20 @@ class EvalTLSTests(StandInPsycopg):
                 self.assert_verified_call(str(self.system_bundle))
                 self.assertEqual(rows, [])
                 self.assertEqual(stderr, "")
+
+    def test_configured_certificate_path_expands_the_home_folder(self):
+        case, _, env_file = self.new_case()
+        home = case / "home"
+        home.mkdir()
+        (home / "root-ca.crt").write_text("test root certificate", encoding="utf-8")
+        env_file.write_text(env_file.read_text().replace(
+            str(case / "root-ca.crt"), "~/root-ca.crt"), encoding="utf-8")
+        # Windows expands ~ from USERPROFILE, POSIX from HOME.
+        with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
+            logger, stderr = self.open_logger(case, env_file)
+        logger.close()
+        self.assert_verified_call(str(home / "root-ca.crt"))
+        self.assertEqual(stderr, "")
 
     def test_without_any_bundle_file_libpq_resolves_the_system_store(self):
         self.set_system_bundle(None)
@@ -297,6 +328,30 @@ class EvalTLSTests(StandInPsycopg):
                 self.assertIn("[eval.postgres]", message)
                 self.assertIn("    verify_server = false", message)
 
+    def test_host_name_mismatch_stops_and_names_the_host_on_the_certificate(self):
+        for failure, certificate_name in HOST_MISMATCH_FAILURES:
+            with self.subTest(failure=failure):
+                _, env_file, message = self.stopped_case(
+                    failure=RuntimeError(failure), stop=EvalServerHostMismatch
+                )
+                self.assertIn("certificate does not match the host you configured", message)
+                self.assertIn("so no worker was started", message)
+                self.assertIn(f"Reason: {failure}", message)
+                self.assertIn(
+                    f"set SUPABASE_DB_HOST in {env_file} to a host name the server's certificate "
+                    f'covers (it names "{certificate_name}").',
+                    message,
+                )
+                self.assertNotIn("SUPABASE_DB_SSLROOTCERT", message)
+                self.assertNotIn("verify_server", message)
+
+    def test_host_name_mismatch_without_a_quoted_name_still_points_at_the_host_setting(self):
+        # Not a captured message: a libpq that words the mismatch without quoting the name.
+        failure = "server certificate does not match host name"
+        _, env_file, message = self.stopped_case(failure=RuntimeError(failure), stop=EvalServerHostMismatch)
+        self.assertIn(f"set SUPABASE_DB_HOST in {env_file} to a host name the server's certificate covers.", message)
+        self.assertNotIn("it names", message)
+
     def test_verification_failure_against_libpq_system_store_names_the_system_store(self):
         self.set_system_bundle(None)
         _, _, message = self.stopped_case(
@@ -342,7 +397,8 @@ class EvalTLSTests(StandInPsycopg):
         self.assertNotIn("verify_server", message)
 
     def test_opt_out_falls_back_rather_than_stopping_on_a_tls_failure(self):
-        for failure in (*VERIFY_FAILURES, NO_TLS_FAILURE):
+        mismatches = tuple(failure for failure, _ in HOST_MISMATCH_FAILURES)
+        for failure in (*VERIFY_FAILURES, *mismatches, NO_TLS_FAILURE):
             with self.subTest(failure=failure):
                 _, rows, _ = self.run_case(verify_server=False, failure=RuntimeError(failure))
                 self.assert_fallback(rows, f"Supabase connect failed: {failure}")
@@ -450,26 +506,33 @@ class FailFastCommandTests(StandInPsycopg):
             code = ringer.main(args)
         return code, stderr.getvalue(), hud, catalog
 
-    def ask_args(self):
+    def ask_args(self, request):
+        # Each ask gets its own request folder: a second ask in one folder fails with
+        # "File exists", a separate issue this file does not test.
         return ["ask", "a question", "--engine", "mock", "--config", str(self.config),
-                "--workdir", str(self.root / "request"), "--identity", "tester"]
+                "--workdir", str(self.root / request), "--identity", "tester"]
 
     def run_args(self, *extra):
         return ["run", str(self.manifest), "--config", str(self.config), "--identity", "tester", *extra]
 
     def test_unverified_server_stops_run_and_ask_before_the_hud_and_any_worker(self):
-        self.psycopg.failure = RuntimeError(VERIFY_FAILURES[1])
-        for args in (self.run_args(), self.ask_args()):
-            with self.subTest(command=args[0]):
-                self.psycopg.calls.clear()
-                code, stderr, hud, catalog = self.run_main(args)
-                self.assertEqual(code, 2, stderr)
-                self.assertIn("could not be verified, so no worker was started", stderr)
-                self.assertEqual(len(self.psycopg.calls), 1, "one attempt, never a weaker retry")
-                hud.assert_not_called()
-                catalog.assert_not_called()
-                self.assertFalse(self.marker.exists(), "no worker may start")
-                self.assertFalse((self.root / "runs.jsonl").exists())
+        stops = (
+            (VERIFY_FAILURES[0], "could not be verified, so no worker was started"),
+            (HOST_MISMATCH_FAILURES[0][0], "does not match the host you configured, so no worker was started"),
+        )
+        for number, (failure, said) in enumerate(stops):
+            for args in (self.run_args(), self.ask_args(f"request-{number}")):
+                with self.subTest(command=args[0], failure=failure):
+                    self.psycopg.failure = RuntimeError(failure)
+                    self.psycopg.calls.clear()
+                    code, stderr, hud, catalog = self.run_main(args)
+                    self.assertEqual(code, 2, stderr)
+                    self.assertIn(said, stderr)
+                    self.assertEqual(len(self.psycopg.calls), 1, "one attempt, never a weaker retry")
+                    hud.assert_not_called()
+                    catalog.assert_not_called()
+                    self.assertFalse(self.marker.exists(), "no worker may start")
+                    self.assertFalse((self.root / "runs.jsonl").exists())
 
     def test_verified_server_connects_once_and_receives_the_rows(self):
         code, stderr, hud, _ = self.run_main(self.run_args("--no-dashboard"))

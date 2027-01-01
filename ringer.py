@@ -6391,15 +6391,23 @@ class Dashboard:
 
 
 # libpq reports a failed connection only as text (no SQLSTATE), so its words are
-# the one signal that the server could not be verified: a bad chain ("SSL error:
-# certificate verify failed"), a wrong host ("server certificate for ... does not
-# match host name"), and a root file that is missing or holds no certificate
-# ("root certificate file ... does not exist", "could not read root certificate
-# file"). Broader words such as "SSL" or "certificate" would also match errors a
-# server sends after it was verified ("no pg_hba.conf entry for host ..., SSL
-# encryption", "connection requires a valid client certificate"), which are not
-# verification failures and keep the JSONL fallback.
-EVAL_SERVER_UNVERIFIED_MARKERS = ("certificate verify failed", "server certificate", "root certificate", "SSL error")
+# the one signal that the server could not be verified: a bad chain or an expired
+# certificate ("SSL error: certificate verify failed"), a certificate with no host
+# name ("could not get server's host name from server certificate"), and a root
+# file that is missing or holds no certificate ("root certificate file ... does
+# not exist", "could not read root certificate file"). "SSL error" alone is not a
+# marker: libpq also puts it before failures that say nothing about the server's
+# certificate, such as a client certificate the server rejected after it was
+# verified ("tlsv1 alert unknown ca"), a handshake the far end dropped ("unexpected
+# eof while reading") and a service that is not Postgres ("wrong version number").
+# Those, and errors a server sends after it was verified ("no pg_hba.conf entry for
+# host ..., SSL encryption", "connection requires a valid client certificate"),
+# keep the JSONL fallback.
+EVAL_SERVER_UNVERIFIED_MARKERS = ("certificate verify failed", "server certificate", "root certificate")
+# A certificate for another host ("server certificate for ... does not match host
+# name") is checked before those markers: a root file or the opt-out is the wrong
+# fix there, so it stops with its own message.
+EVAL_SERVER_HOST_MISMATCH_MARKER = "does not match host name"
 # A server that offers no TLS cannot be verified either, but the root-file fix and
 # the opt-out do not apply to it, so it stops with its own message.
 EVAL_SERVER_WITHOUT_TLS_MARKER = "server does not support SSL"
@@ -6419,6 +6427,23 @@ class EvalServerUnverified(Exception):
             "  Or connect encrypted but unverified (anyone on the network path can then "
             "impersonate the server) with this line under [eval.postgres] in your ringer config:\n"
             "    verify_server = false"
+        )
+
+
+class EvalServerHostMismatch(Exception):
+    """The eval database server's certificate names another host, so the run stops before any worker."""
+
+    def __init__(self, *, reason: str, env_file: Path) -> None:
+        # libpq names the certificate's first host name, e.g.
+        # 'server certificate for "db.example.com" (and 1 other name) does not match host name "10.0.0.5"'.
+        named = re.search(r'server certificate for "([^"]+)"', reason)
+        covered = f' (it names "{named.group(1)}")' if named else ""
+        super().__init__(
+            "the eval database server's certificate does not match the host you configured, "
+            "so no worker was started.\n"
+            f"  Reason: {reason}\n"
+            f"  Fix: if that is your database server, set SUPABASE_DB_HOST in {env_file} to a host "
+            f"name the server's certificate covers{covered}."
         )
 
 
@@ -6545,6 +6570,8 @@ class EvalLogger:
         except Exception as exc:
             if postgres.verify_server and EVAL_SERVER_WITHOUT_TLS_MARKER in str(exc):
                 raise EvalServerWithoutTls(reason=str(exc)) from exc
+            if postgres.verify_server and EVAL_SERVER_HOST_MISMATCH_MARKER in str(exc):
+                raise EvalServerHostMismatch(reason=str(exc), env_file=postgres.env_file) from exc
             if postgres.verify_server and any(marker in str(exc) for marker in EVAL_SERVER_UNVERIFIED_MARKERS):
                 raise EvalServerUnverified(
                     reason=str(exc), root_cert=tls["sslrootcert"], env_file=postgres.env_file
