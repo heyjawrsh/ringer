@@ -8,12 +8,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from ringer import PersistentHudServer  # noqa: E402
+from ringer import PersistentHudServer, RINGSIDE_TOKEN_HEADER  # noqa: E402
 
 
 class DeadOrchestratorTests(unittest.TestCase):
@@ -80,7 +80,8 @@ class DeadOrchestratorTests(unittest.TestCase):
         )
 
     def fetch_runs(self) -> dict[str, dict[str, object]]:
-        with urlopen(f"http://127.0.0.1:{self.port}/api/runs", timeout=5) as response:
+        auth = {RINGSIDE_TOKEN_HEADER: self.server.access.token}
+        with urlopen(Request(f"http://127.0.0.1:{self.port}/api/runs", headers=auth), timeout=5) as response:
             self.assertEqual(200, response.status)
             payload = json.loads(response.read().decode("utf-8"))
         return {run["run_id"]: run for run in payload["runs"]}
@@ -103,7 +104,7 @@ class DeadOrchestratorTests(unittest.TestCase):
             "POST",
             "/api/pilot/decision",
             body=body,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", RINGSIDE_TOKEN_HEADER: self.server.access.token},
         )
         response = conn.getresponse()
         payload = json.loads(response.read().decode("utf-8"))

@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import sys
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from ringer import PersistentHudServer  # noqa: E402
+from ringer import PersistentHudServer, RINGSIDE_TOKEN_HEADER  # noqa: E402
 
 
 class PilotDecisionEndpointTests(unittest.TestCase):
@@ -20,6 +22,9 @@ class PilotDecisionEndpointTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.root / "ringer-home")})
+        home.start()
+        self.addCleanup(home.stop)
         self.state_dir = self.root / "state"
         self.runs_dir = self.state_dir / "runs"
         self.decisions_dir = self.state_dir / "pilot-decisions"
@@ -66,7 +71,7 @@ class PilotDecisionEndpointTests(unittest.TestCase):
     ) -> tuple[int, dict[str, object]]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         self.addCleanup(conn.close)
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", RINGSIDE_TOKEN_HEADER: self.server.access.token}
         if origin is not None:
             headers["Origin"] = origin
         if host is not None:
@@ -78,7 +83,9 @@ class PilotDecisionEndpointTests(unittest.TestCase):
         conn.request(method, "/api/pilot/decision", body=body, headers=headers)
         response = conn.getresponse()
         raw = response.read()
-        payload = json.loads(raw.decode("utf-8")) if raw else {}
+        # The shared Host and Origin check answers in plain text, before the route.
+        is_json = response.headers.get_content_type() == "application/json"
+        payload = json.loads(raw.decode("utf-8")) if is_json else {}
         return response.status, payload
 
     def assert_decision_file(
@@ -155,7 +162,7 @@ class PilotDecisionEndpointTests(unittest.TestCase):
 
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         self.addCleanup(conn.close)
-        conn.request("GET", "/api/pilot/decision")
+        conn.request("GET", "/api/pilot/decision", headers={RINGSIDE_TOKEN_HEADER: self.server.access.token})
         response = conn.getresponse()
         response.read()
 

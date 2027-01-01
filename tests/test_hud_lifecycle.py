@@ -32,6 +32,9 @@ class HudLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="ringer-hud-lifecycle-")
         self.addCleanup(self.tmp.cleanup)
+        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(Path(self.tmp.name) / "ringer-home")})
+        home.start()
+        self.addCleanup(home.stop)
         self.config = base_config(Path(self.tmp.name))
 
     def capture(self, function: object, *args: object, **kwargs: object) -> tuple[int, str]:

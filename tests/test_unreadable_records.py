@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -75,17 +75,18 @@ class UnreadableRecordsTests(unittest.TestCase):
         self.addCleanup(server.stop)
         return server, f"http://127.0.0.1:{port}"
 
-    def get_json(self, base: str, path: str) -> dict[str, object]:
-        with urlopen(f"{base}{path}", timeout=5) as response:
+    def get_json(self, server: PersistentHudServer, base: str, path: str) -> dict[str, object]:
+        auth = {ringer.RINGSIDE_TOKEN_HEADER: server.access.token}
+        with urlopen(Request(f"{base}{path}", headers=auth), timeout=5) as response:
             self.assertEqual(200, response.status)
             return json.loads(response.read().decode("utf-8"))
 
     def test_corrupt_run_files_are_counted(self) -> None:
         self.write_run("valid-run", 1.0)
         self.write_corrupt_run("corrupt-run", 2.0)
-        _server, base = self.start_server()
+        server, base = self.start_server()
 
-        payload = self.get_json(base, "/api/runs")
+        payload = self.get_json(server, base, "/api/runs")
 
         self.assertEqual(1, payload["unreadable"])
         self.assertEqual(["valid-run"], [run["run_id"] for run in payload["runs"]])
@@ -95,9 +96,9 @@ class UnreadableRecordsTests(unittest.TestCase):
             self.write_run(f"valid-{index:02d}", float(index + 1))
         for index in range(4):
             self.write_corrupt_run(f"corrupt-{index:02d}", float(13 + index))
-        _server, base = self.start_server()
+        server, base = self.start_server()
 
-        payload = self.get_json(base, "/api/runs")
+        payload = self.get_json(server, base, "/api/runs")
 
         self.assertEqual(4, payload["unreadable"])
         self.assertEqual(12, len(payload["runs"]))
@@ -109,9 +110,9 @@ class UnreadableRecordsTests(unittest.TestCase):
     def test_corrupt_artifact_library_is_reported_unreadable(self) -> None:
         library_path = self.artifacts_dir / "library.json"
         library_path.write_text("{not json\n", encoding="utf-8")
-        _server, base = self.start_server()
+        server, base = self.start_server()
 
-        payload = self.get_json(base, "/api/library")
+        payload = self.get_json(server, base, "/api/library")
 
         self.assertEqual({"artifacts": {}, "unreadable": 1}, payload)
         self.assertEqual("{not json\n", library_path.read_text(encoding="utf-8"))

@@ -194,14 +194,16 @@ class PersistentHudServerTests(unittest.TestCase):
             def __init__(self, args, **kwargs):
                 opened.append(str(args[-1]))
 
-        _server, port = self.start_server()
+        server, port = self.start_server()
+        origin = f"http://127.0.0.1:{port}"
+        request = Request(
+            f"{origin}/api/open-folder?artifact=demo&run={run_id}",
+            headers={ringer.RINGSIDE_TOKEN_HEADER: server.access.token, "Origin": origin},
+            method="POST",
+        )
         with mock.patch.object(ringer.subprocess, "Popen", FakePopen), \
                 mock.patch.object(ringer.sys, "platform", "darwin"):
-            with urlopen(
-                f"http://127.0.0.1:{port}/api/open-folder"
-                f"?artifact=demo&run={run_id}",
-                timeout=5,
-            ) as response:
+            with urlopen(request, timeout=5) as response:
                 self.assertEqual(204, response.status)
 
         self.assertEqual(
