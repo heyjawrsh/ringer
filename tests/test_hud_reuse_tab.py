@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -19,12 +20,13 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import ringer  # noqa: E402
+from tests.test_hud_origin import isolate_home  # noqa: E402
 from tests.test_hud_single_tab import config as hud_config  # noqa: E402
 
 
@@ -35,6 +37,11 @@ class HudReuseTabTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.config = hud_config(self.root)
         self.output = io.StringIO()
+        # These tests fake the spawn, so they lift the switch the test runner sets.
+        isolate_home(self, self.root)
+        lifted = mock.patch.dict(os.environ, {"RINGER_NO_HUD": ""})
+        lifted.start()
+        self.addCleanup(lifted.stop)
         for name, value in (("hud_is_alive", True), ("hud_is_healthy", True)):
             if not hasattr(ringer, name):  # hud_is_healthy exists only on newer checkouts
                 continue
@@ -147,13 +154,30 @@ class HudReuseTabTests(unittest.TestCase):
 
 
 class HudViewerLookupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(temp.cleanup)
+        self.state_dir = Path(temp.name)
+        isolate_home(self, self.state_dir)
+
     def test_lookup_uses_viewer_endpoint_and_short_timeout(self) -> None:
         for value, expected in ((3.0, 3.0), (None, None), (True, None), ("3", None)):
             with self.subTest(value=value):
                 response = io.BytesIO(json.dumps({"seconds_since_viewer": value}).encode())
                 with mock.patch.object(ringer.urllib.request, "urlopen", return_value=response) as lookup:
                     self.assertEqual(expected, ringer.hud_viewer_seconds_since_ping(8701))
-                lookup.assert_called_once_with("http://127.0.0.1:8701/api/viewer-status", timeout=1)
+                request = lookup.call_args.args[0]
+                self.assertEqual("http://127.0.0.1:8701/api/viewer-status", request.full_url)
+                self.assertEqual({"timeout": 1}, lookup.call_args.kwargs)
+
+    def test_lookup_sends_the_token_written_for_that_port(self) -> None:
+        ringer.hud_token_path(8701).parent.mkdir()
+        ringer.write_private_file(ringer.hud_token_path(8701), "secret-token\n")
+        response = io.BytesIO(json.dumps({"seconds_since_viewer": 1.0}).encode())
+        with mock.patch.object(ringer.urllib.request, "urlopen", return_value=response) as lookup:
+            ringer.hud_viewer_seconds_since_ping(8701)
+        request = lookup.call_args.args[0]
+        self.assertEqual("secret-token", request.get_header(ringer.RINGSIDE_TOKEN_HEADER.capitalize()))
 
     def test_missing_endpoint_and_invalid_json_are_not_recent_viewers(self) -> None:
         error = HTTPError("http://127.0.0.1:8700/api/viewer-status", 404, "Not Found", None, None)
@@ -166,21 +190,23 @@ class HudViewerLookupTests(unittest.TestCase):
 class HudViewerServerTests(unittest.TestCase):
     def test_viewer_status_before_and_after_ping(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            isolate_home(self, Path(temp))
             server = ringer.PersistentHudServer(Path(temp), preferred_port=0, open_viewer=False)
             with contextlib.redirect_stdout(io.StringIO()):
                 port = server.start()
             try:
                 base = f"http://127.0.0.1:{port}"
-                with urlopen(f"{base}/api/viewer-status", timeout=5) as response:
+                auth = {ringer.RINGSIDE_TOKEN_HEADER: server.access.token}
+                with urlopen(Request(f"{base}/api/viewer-status", headers=auth), timeout=5) as response:
                     self.assertEqual(200, response.status)
                     self.assertEqual("no-store", response.headers["Cache-Control"])
                     self.assertEqual({"seconds_since_viewer": None}, json.load(response))
                 self.assertIsNone(ringer.hud_viewer_seconds_since_ping(port))
-                with urlopen(f"{base}/api/viewer-ping", timeout=5) as response:
+                with urlopen(Request(f"{base}/api/viewer-ping", headers=auth), timeout=5) as response:
                     self.assertEqual(204, response.status)
                     self.assertEqual("no-store", response.headers["Cache-Control"])
                     self.assertEqual(b"", response.read())
-                with urlopen(f"{base}/api/viewer-status", timeout=5) as response:
+                with urlopen(Request(f"{base}/api/viewer-status", headers=auth), timeout=5) as response:
                     seconds = json.load(response)["seconds_since_viewer"]
                 self.assertIsInstance(seconds, float)
                 self.assertGreaterEqual(seconds, 0)

@@ -23,6 +23,13 @@
     return null;
   };
   const bridge = window.ringsideNative;
+  const session = window.ringsideSession;
+  const failure = (response) =>
+    new Error(
+      response.status === 401
+        ? session.signedOutMessage
+        : `HTTP ${response.status}`,
+    );
   const state = {
     runs: [],
     artifacts: [],
@@ -482,7 +489,7 @@
       // suppress standalone meta-refresh, and update live content in place.
       const baseHref = bridge
         ? bridge.artifactURL(v?.path || a.live_path)
-        : new URL(href, window.location.href).href;
+        : new URL(session.artifactPath(href), window.location.href).href;
       const base = `<base href="${esc(baseHref)}" target="_blank">`;
       let html = raw.replace(
         /<meta[^>]+http-equiv=["']?refresh["']?[^>]*>/gi,
@@ -508,6 +515,10 @@
       state.frameKey = key;
       state.frameContent = html;
       const iframe = document.createElement("iframe");
+      iframe.setAttribute(
+        "sandbox",
+        "allow-same-origin allow-popups allow-popups-to-escape-sandbox",
+      );
       iframe.title = `${a.name} output preview`;
       iframe.srcdoc = html;
       $("frame-wrap").replaceChildren(iframe);
@@ -520,8 +531,8 @@
       );
     }
   }
-  // Same-origin local output documents have always been executable previews.
-  // Retain their DOM nodes so scripts, scroll position and disclosures survive polling.
+  // Previews are sandboxed without scripts, so worker output cannot call the HUD API.
+  // Retain their DOM nodes so scroll position and disclosures survive polling.
   function morphPreview(have, want) {
     if (have.nodeType === 1) {
       for (const name of have.getAttributeNames())
@@ -635,8 +646,8 @@
     if (!path || !path.startsWith("/"))
       throw new Error("Invalid local resource");
     const base = bridge ? await bridge.serverURL : "";
-    const response = await fetch(base + path, { cache: "no-store" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const response = await session.fetch(base + path, { cache: "no-store" });
+    if (!response.ok) throw failure(response);
     return type === "text" ? response.text() : response.json();
   }
   async function poll(name, operation) {
@@ -850,10 +861,11 @@
     const v = a.versions.find((v) => v.key === state.version);
     try {
       const base = bridge ? await bridge.serverURL : "";
-      const response = await fetch(
+      const response = await session.fetch(
         `${base}/api/open-folder?artifact=${encodeURIComponent(a.name)}&run=${encodeURIComponent(v?.run_id || a.current_run_id || "")}`,
+        { method: "POST" },
       );
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) throw failure(response);
       $("library-error").hidden = true;
     } catch (error) {
       $("library-error").hidden = false;
@@ -870,6 +882,15 @@
     if (state.compact) setCompact(false);
     if (state.view === "logs") $("back-to-run").click();
   });
+  if (!bridge) {
+    // Tells `ringer.py hud` a tab is open, so it reuses this one instead of opening another.
+    const pingViewer = () =>
+      session
+        .fetch("/api/viewer-ping", { cache: "no-store" })
+        .catch(() => {});
+    pingViewer();
+    setInterval(pingViewer, 5000);
+  }
   if (bridge) {
     $("hud-hide").hidden = false;
     $("hud-hide").onclick = bridge.hide;

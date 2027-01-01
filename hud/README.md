@@ -10,7 +10,7 @@ cargo tauri build                  # bundle lands in target/release/bundle/
 cargo tauri dev                    # live-reload dev mode
 ```
 
-The frontend is shared with the browser: `dashboard/ringside.html`, `dashboard/ringside.css`, `dashboard/ringside.js`, and `dashboard/assets/`, plus the native transport in `frontend/hud.js`. Both `scripts/sync-dist.sh` and `build.rs` copy these sources before embedding them. Edit the sources, never `dist/`. Native Models and Open folder use the local browser HUD; keep `ringer.py hud` running for those actions.
+The frontend is shared with the browser: `dashboard/ringside.html`, `dashboard/ringside.css`, `dashboard/ringside.js`, `dashboard/ringside-session.js`, and `dashboard/assets/`, plus the native transport in `frontend/hud.js`. The app signs in to the HUD with the token the HUD on the configured `[hud] port` writes to `~/.ringer/hud-token-<port>` (`$RINGER_HOME` when set; the `hud_token` command); an app built before that command shows "older than the running HUD" in Models until it is rebuilt. Both `scripts/sync-dist.sh` and `build.rs` copy these sources before embedding them. Edit the sources, never `dist/`. Native Models and Open folder use the local browser HUD; keep `ringer.py hud` running for those actions.
 
 ## Behavior
 

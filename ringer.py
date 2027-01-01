@@ -7,10 +7,12 @@ import base64
 import contextlib
 import errno
 import hashlib
+import hmac
 import json
 import mimetypes
 import os
 import re
+import secrets
 import shlex
 import signal
 import shutil
@@ -33,6 +35,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -43,7 +46,7 @@ from html import escape as html_escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 TOOL_NAME = "ringer"
@@ -93,6 +96,18 @@ UNATTRIBUTED_MODEL_DISPLAY = "(unattributed legacy rows)"
 CSP_META_TAG = (
     '<meta http-equiv="Content-Security-Policy" '
     'content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:">'
+)
+# Worker HTML gets a sandbox with no scripts, forms, popups, plugins or top navigation.
+# allow-same-origin keeps the page on the server's origin, so its links and its sibling
+# CSS, images, fonts and media are same-origin requests that pass hud_request_refusal;
+# an opaque origin made every one of them cross-site. With no script on the page,
+# nothing can use that origin to reach a data route. Run data under /api, /logs and
+# /artifacts needs the token header, which a page cannot add; /api/session needs a one-time
+# launch code; /k/ URLs are authorized by the artifact key in the URL, which the page's own
+# /k/ address already holds, and serve only artifacts.
+WORKER_ARTIFACT_CSP = (
+    "sandbox allow-same-origin; default-src 'none'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; font-src 'self'; media-src 'self'"
 )
 DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "dashboard" / "dashboard.html"
 RINGSIDE_HTML_PATH = Path(__file__).resolve().parent / "dashboard" / "ringside.html"
@@ -5465,6 +5480,10 @@ def read_ringside_html() -> str:
 """
 
 
+# Origins of the Ringside Tauri webview (macOS/Linux, then Windows), which reads the HUD cross-origin.
+HUD_NATIVE_ORIGINS = frozenset({"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"})
+
+
 def send_response_body(
     handler: BaseHTTPRequestHandler,
     status: HTTPStatus,
@@ -5477,7 +5496,7 @@ def send_response_body(
     handler.send_header("Content-Type", content_type)
     # The native webview reads only this local HUD. Never expose it to arbitrary sites.
     origin = handler.headers.get("Origin", "")
-    if origin in {"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"}:
+    if origin in HUD_NATIVE_ORIGINS:
         handler.send_header("Access-Control-Allow-Origin", origin)
         handler.send_header("Vary", "Origin")
     if no_store:
@@ -5532,21 +5551,115 @@ def read_active_runs_file() -> dict[str, Any]:
     return read_json_object(active_runs_path(), {})
 
 
-def resolve_artifact_http_path(artifact_root: Path, request_path: str) -> Path | None:
-    if request_path == "/artifacts/library.json":
-        relative = "library.json"
-    elif request_path.startswith("/artifacts/"):
-        relative = request_path[len("/artifacts/") :]
-    else:
-        return None
-    if not relative:
-        return None
-    decoded = urllib.parse.unquote(relative)
-    root = artifact_root.resolve()
-    candidate = (root / decoded).resolve()
-    if candidate == root or root not in candidate.parents:
-        return None
-    return candidate
+# Native Windows has no O_NOFOLLOW, O_DIRECTORY or dir_fd. There the artifact
+# and token reads check paths with lstat and compare identities instead.
+# os.lstat with dir_fd is fstatat, which os.supports_dir_fd lists under os.stat.
+NOFOLLOW_OPENS = (
+    hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and {os.open, os.stat} <= os.supports_dir_fd
+)
+
+
+def _same_file(listed, opened):
+    return (listed.st_dev, listed.st_ino) == (opened.st_dev, opened.st_ino)
+
+
+@contextlib.contextmanager
+def _artifact_open_resolved(artifact_root, relative_parts):
+    """Without no-follow opens, refuse any link or junction below the root by its resolved path."""
+    # On Windows a backslash or a drive inside one part would step out of the root.
+    if any(os.path.split(part) != ("", part) or os.path.splitdrive(part)[0] for part in relative_parts):
+        raise FileNotFoundError
+    root = os.path.realpath(artifact_root)
+    path = os.path.join(root, *relative_parts)
+    # lstat refuses a linked leaf, and anything but a regular file, before an open could block.
+    listed = os.lstat(path)
+    if not stat.S_ISREG(listed.st_mode):
+        raise FileNotFoundError
+    # realpath resolves symlinks and Windows junctions at every level, so equality refuses
+    # them all. It also refuses device names, and the trailing dots and spaces Windows drops.
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(path):
+        raise FileNotFoundError
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        # A file swapped in after the checks has another identity. These path checks
+        # are not atomic the way the dir_fd chain is: a writer below the root who swaps
+        # a directory for a link and back between them could still win a race.
+        if not _same_file(listed, os.fstat(fd)):
+            raise FileNotFoundError
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _artifact_open_checked(artifact_root, relative_parts):
+    """Hold a checked regular leaf, and its no-follow directory chain where os.open has one, until the caller finishes."""
+    if not relative_parts or any(
+        not isinstance(part, str) or part in ("", ".", "..") or "/" in part or "\0" in part
+        for part in relative_parts
+    ):
+        raise FileNotFoundError
+    if not NOFOLLOW_OPENS:
+        with _artifact_open_resolved(artifact_root, relative_parts) as fd:
+            yield fd
+        return
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with contextlib.ExitStack() as stack:
+        # The root itself is trusted and may have symlinked ancestors. Below it,
+        # every lookup is relative to an open, checked directory, never a path.
+        parent_fd = os.open(artifact_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        stack.callback(os.close, parent_fd)
+        for index, part in enumerate(relative_parts):
+            final = index == len(relative_parts) - 1
+            before = os.lstat(part, dir_fd=parent_fd)
+            expected_type = stat.S_ISREG if final else stat.S_ISDIR
+            if not expected_type(before.st_mode):
+                raise FileNotFoundError
+            fd = os.open(part, flags if final else flags | os.O_DIRECTORY, dir_fd=parent_fd)
+            stack.callback(os.close, fd)
+            opened = os.fstat(fd)
+            if not expected_type(opened.st_mode) or (
+                before.st_dev, before.st_ino
+            ) != (opened.st_dev, opened.st_ino):
+                raise FileNotFoundError
+            parent_fd = fd
+        yield fd
+
+
+def artifact_is_ringer_generated(artifact_root, relative_parts):
+    """Recognize only the fixed generated layouts, with no links below the root."""
+    def name(value):
+        return value not in (".", "..") and re.fullmatch(r"[A-Za-z0-9._-]+", value) is not None
+
+    def html_name(value):
+        return value.endswith(".html") and name(value[:-5])
+
+    parts = relative_parts
+    if not parts or any(not isinstance(part, str) for part in parts):
+        return False
+    generated = False
+    if len(parts) == 1:
+        generated = parts[0] == "library.json" or html_name(parts[0])
+    elif len(parts) == 2 and parts[0] == "live":
+        generated = html_name(parts[1])
+    elif len(parts) == 3 and name(parts[1]):
+        if parts[0] == "versions":
+            generated = html_name(parts[2])
+        elif parts[0] == "view" and parts[2].endswith(".html"):
+            stem = parts[2][:-5]
+            generated = any(
+                stem[index:index + 2] == "--" and name(stem[:index]) and name(stem[index + 2:])
+                for index in range(len(stem) - 1)
+            )
+    if not generated:
+        return False
+    try:
+        with _artifact_open_checked(artifact_root, parts):
+            return True
+    except (OSError, ValueError):
+        return False
 
 
 def task_log_path_from_state(state_path: Path, task_key: str) -> Path | None:
@@ -5597,28 +5710,310 @@ def hud_task_log_path(state_dir: Path, run_id: str, task_key: str) -> Path | Non
 
 
 def serve_artifact_path(handler: BaseHTTPRequestHandler, artifact_root: Path, path: str) -> bool:
-    artifact_path = resolve_artifact_http_path(artifact_root, path)
-    if artifact_path is None:
+    if not path.startswith("/artifacts/"):
         return False
+    relative_parts = urllib.parse.unquote(path[len("/artifacts/") :]).split("/")
+    generated = False
     try:
-        if not artifact_path.is_file():
-            raise FileNotFoundError
-        body = artifact_path.read_bytes()
-    except (FileNotFoundError, OSError):
-        handler.send_error(HTTPStatus.NOT_FOUND)
-        return True
-    send_response_body(
-        handler,
-        HTTPStatus.OK,
-        body,
-        content_type=artifact_content_type(artifact_path),
-        no_store=True,
-    )
+        with contextlib.ExitStack() as stack:
+            try:
+                fd = stack.enter_context(_artifact_open_checked(artifact_root, relative_parts))
+            except (OSError, ValueError):
+                fd = None
+            # Hold the checked file AND directory chain before classification.
+            # Even a replacement immediately after the helper returns cannot
+            # change the bytes we serve. Never reopen the classified path.
+            generated = artifact_is_ringer_generated(artifact_root, relative_parts)
+            if fd is None:
+                raise FileNotFoundError
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                body = stream.read()
+        status = HTTPStatus.OK
+        content_type = artifact_content_type(Path(relative_parts[-1]))
+    except (OSError, ValueError):
+        status = HTTPStatus.NOT_FOUND
+        body = b"Not Found\n"
+        content_type = "text/plain; charset=utf-8"
+        generated = False
+    handler.send_response(status)
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    # A /k/ URL carries the artifact key. This header only sets the default referrer policy:
+    # a worker page can override it with its own <meta name="referrer">, so a click on an
+    # external link in that page can still send the /k/<key> URL. Never rely on the key
+    # staying out of a Referer.
+    handler.send_header("Referrer-Policy", "no-referrer")
+    if not generated:
+        handler.send_header("Content-Security-Policy", WORKER_ARTIFACT_CSP)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
     return True
+
+
+# Any port: a forwarded port (ssh -L 9000:localhost:8700) reaches the server with the browser's
+# port in Host. DNS rebinding is refused by the name, so the port carries no protection.
+LOOPBACK_HOST = re.compile(r"(127\.0\.0\.1|localhost)(:[1-9][0-9]{0,4})?", re.IGNORECASE)
+
+
+def hud_request_refusal(handler):
+    """Validate the original target and browser headers before method dispatch."""
+    # BaseHTTPRequestHandler collapses leading // in self.path. Inspect the
+    # request line so network-path targets cannot become trusted local routes.
+    target = handler.requestline.split()[1]
+    if not target.startswith("/") or target.startswith("//"):
+        return HTTPStatus.BAD_REQUEST
+    handler.hud_target = urllib.parse.urlparse(target)
+    hosts = handler.headers.get_all("Host", [])
+    origins = handler.headers.get_all("Origin", [])
+    sites = handler.headers.get_all("Sec-Fetch-Site", [])
+    if len(hosts) != 1 or len(origins) > 1 or len(sites) > 1:
+        return HTTPStatus.FORBIDDEN
+    if not LOOPBACK_HOST.fullmatch(hosts[0]):
+        return HTTPStatus.FORBIDDEN
+    # A browser sends Origin in lowercase, so a same-origin request matches the lowercased Host.
+    host = hosts[0].lower()
+    path = handler.hud_target.path
+    data_route = path != "/" if handler.hud_all_paths else path.startswith(("/api", "/logs", "/artifacts", "/k/"))
+    # The native webview is a cross-site caller by design, so its Origin skips these browser
+    # checks. A page cannot forge Origin, but a local server on port 80 or 443 can serve a page
+    # at http(s)://tauri.localhost, which then sends it. That page still needs the token header
+    # (the artifact key under /k/) for data and a launch code for /api/session.
+    if data_route and not (origins and origins[0] in HUD_NATIVE_ORIGINS):
+        if origins and origins[0] != f"http://{host}":
+            return HTTPStatus.FORBIDDEN
+        if sites and sites[0] not in ("same-origin", "none"):
+            return HTTPStatus.FORBIDDEN
+    return None
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+
+
+def stop_serving(httpd: ThreadingHTTPServer | None, thread: threading.Thread | None) -> None:
+    """Stop a local server and release its port, also after a start interrupted before it served."""
+    serving = thread if thread is not None and thread.is_alive() else None
+    if httpd is not None:
+        if serving is not None:
+            # shutdown() waits for serve_forever to return: with no serve thread it waits forever.
+            httpd.shutdown()
+        httpd.server_close()
+    if serving is not None:
+        serving.join(timeout=2)
+
+
+RINGSIDE_TOKEN_HEADER = "X-Ringside-Token"
+HUD_TOKEN_FILENAME = "hud-token"
+LAUNCH_CODE_SECONDS = 120
+SESSION_BODY_LIMIT = 4096
+RINGSIDE_SIGNED_OUT = "Ringside token required: run `ringer.py hud` to open a signed-in tab.\n"
+# Apps built before token auth cannot send the header; their Models tab shows payload.error.
+RINGSIDE_OLD_APP_MESSAGE = (
+    "This Ringside app is older than the running HUD. Update or rebuild the app, then restart it."
+)
+
+
+class LocalServerAccess:
+    """The per-start secret that every data route of a local Ringside server checks.
+
+    The token travels in a header, never a cookie: cookies are not isolated by
+    port (RFC 6265 section 8.5), so any other server on this machine's loopback
+    would receive one. A browser tab gets the token by trading a one-time launch
+    code; previews load images and links through a key derived from the token,
+    because an iframe or a link cannot add a header.
+    """
+
+    def __init__(self) -> None:
+        self.token = secrets.token_urlsafe(32)
+        self.artifact_key = hmac.new(
+            self.token.encode("utf-8"), b"ringside-artifacts", hashlib.sha256
+        ).hexdigest()
+        self._launch_codes: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _same(value: Any, expected: str) -> bool:
+        return isinstance(value, str) and hmac.compare_digest(value.encode("utf-8"), expected.encode("utf-8"))
+
+    def token_matches(self, value: Any) -> bool:
+        return self._same(value, self.token)
+
+    def artifact_key_matches(self, value: Any) -> bool:
+        return self._same(value, self.artifact_key)
+
+    def mint_launch_code(self) -> str:
+        code = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        with self._lock:
+            self._launch_codes = {c: end for c, end in self._launch_codes.items() if end > now}
+            self._launch_codes[code] = now + LAUNCH_CODE_SECONDS
+        return code
+
+    def redeem_launch_code(self, code: Any) -> bool:
+        """Each code works once, within LAUNCH_CODE_SECONDS of being minted."""
+        if not isinstance(code, str):
+            return False
+        with self._lock:
+            end = self._launch_codes.pop(code, None)
+        return end is not None and end > time.monotonic()
+
+
+def write_private_file(path: Path, text: str) -> None:
+    """Replace path with a file only this account can read, written without following links."""
+    temp = path.with_name(f".{path.name}.tmp")
+    with contextlib.suppress(FileNotFoundError):
+        temp.unlink()
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+    os.replace(temp, path)
+
+
+def hud_token_path(port: int) -> Path:
+    """Where the HUD bound to port keeps its token: beside active-runs.json, which every config shares.
+
+    Keyed to the port, not the state dir. A client reads the file for the exact port it is
+    about to call, so it finds the running HUD's token whatever config started that HUD, and
+    sends no token to a port with no file. A HUD that exits without its cleanup (SIGKILL,
+    SIGHUP) leaves its file, so a server that later binds that port can be sent that dead
+    token; no later HUD accepts it, since each start makes a new one.
+    """
+    return ringer_home() / f"{HUD_TOKEN_FILENAME}-{port}"
+
+
+def read_hud_token(port: int) -> str | None:
+    """The token of the HUD on port, read only from a regular file this account owns, never through a link.
+
+    The file is written 0600, but its mode is not checked here: a WSL /mnt/c
+    drive reports every file as 0777, and refusing a file other accounts can
+    already read would only break sign-in, not protect the token.
+    """
+    path = hud_token_path(port)
+    listed = None
+    try:
+        if NOFOLLOW_OPENS:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        else:
+            listed = os.lstat(path)
+            if not stat.S_ISREG(listed.st_mode):
+                return None
+            fd = os.open(path, os.O_RDONLY)
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            if listed is not None and not _same_file(listed, info):
+                return None
+            # Windows has no uid to check. The file lives in the ringer home: ~/.ringer in
+            # the user's profile, unless $RINGER_HOME moves it somewhere other accounts can write.
+            if hasattr(os, "getuid") and info.st_uid != os.getuid():
+                return None
+            token = stream.read(256).strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return token or None
+
+
+class LocalServerHandler(BaseHTTPRequestHandler):
+    """Request checks and routes shared by the persistent HUD and a run's Dashboard."""
+
+    hud_all_paths = False
+    access: LocalServerAccess
+    artifact_root: Path
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        refusal = hud_request_refusal(self)
+        if refusal is None:
+            return True
+        self.close_connection = True
+        body = b"forbidden" if refusal == HTTPStatus.FORBIDDEN else b"bad request"
+        self.send_response(refusal)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        return False
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        """Preflight for the native app, which sends the token header cross-origin."""
+        origin = self.headers.get("Origin")
+        if origin not in HUD_NATIVE_ORIGINS:
+            self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+            return
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST")
+        self.send_header("Access-Control-Allow-Headers", RINGSIDE_TOKEN_HEADER)
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Vary", "Origin")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def has_token(self) -> bool:
+        return self.access.token_matches(self.headers.get(RINGSIDE_TOKEN_HEADER))
+
+    def refuse_without_token(self) -> None:
+        # Through send_response_body, so the native webview gets CORS headers and can read the 401.
+        send_response_body(
+            self,
+            HTTPStatus.UNAUTHORIZED,
+            RINGSIDE_SIGNED_OUT.encode("utf-8"),
+            content_type="text/plain; charset=utf-8",
+            no_store=True,
+        )
+
+    def serve_keyed_artifact(self, path: str) -> None:
+        """Serve /k/<artifact key>/artifacts/..., the form previews and links can load."""
+        key, _, rest = path[len("/k/") :].partition("/")
+        if not self.access.artifact_key_matches(key):
+            self.refuse_without_token()
+            return
+        if not serve_artifact_path(self, self.artifact_root, "/" + rest):
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+    def start_session(self) -> None:
+        """Trade a one-time launch code for the token and the artifact key."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if not 0 < length <= SESSION_BODY_LIMIT:
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            code = json.loads(self.rfile.read(length)).get("code")
+        except (ValueError, AttributeError):
+            code = None
+        if not self.access.redeem_launch_code(code):
+            send_response_body(
+                self,
+                HTTPStatus.FORBIDDEN,
+                b"launch link expired or already used: run `ringer.py hud` for a new one\n",
+                content_type="text/plain; charset=utf-8",
+                no_store=True,
+            )
+            return
+        send_json_response(self, {"token": self.access.token, "artifact_key": self.access.artifact_key})
+
+    def serve_static(self, path: Path, content_type: str) -> None:
+        try:
+            body = path.read_bytes()
+        except OSError:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        send_response_body(self, HTTPStatus.OK, body, content_type=content_type, no_store=True)
+
+    def log_message(self, _format: str, *_args: Any) -> None:
+        return
+
+
+RINGSIDE_SESSION_JS_PATH = RINGSIDE_HTML_PATH.with_name("ringside-session.js")
+JAVASCRIPT_CONTENT_TYPE = "text/javascript; charset=utf-8"
 
 
 class PersistentHudServer:
@@ -5632,6 +6027,7 @@ class PersistentHudServer:
         self.state_dir = state_dir
         self.preferred_port = preferred_port
         self.open_viewer = open_viewer
+        self.access = LocalServerAccess()
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
         self.port: int | None = None
@@ -5642,15 +6038,73 @@ class PersistentHudServer:
         self.update_status: dict[str, Any] | None = None
         self.last_viewer_ping: float | None = None
 
+    def models_payload(self) -> dict[str, Any]:
+        try:
+            return build_models_api_payload(
+                log_path=self.model_log_path or (self.state_dir / "runs.jsonl"),
+                default_log_path=self.default_model_log_path,
+                db_path=self.model_db_path,
+                notes_path=self.model_notes_path,
+            )
+        except Exception as exc:
+            return self.models_error_payload(str(exc) or exc.__class__.__name__)
+
+    @staticmethod
+    def models_error_payload(message: str) -> dict[str, Any]:
+        return {
+            "generated_at": utc_now_iso(),
+            "columns": list(MODEL_SCOREBOARD_COLUMNS),
+            "groups": [],
+            "rollup": [],
+            "error": message,
+        }
+
     def start(self) -> int:
         state_dir = self.state_dir
-        artifact_root = artifacts_dir(state_dir)
         preferred_port = self.preferred_port
         server_ref = self
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(LocalServerHandler):
+            access = self.access
+            artifact_root = artifacts_dir(state_dir)
+
             def do_GET(self) -> None:  # noqa: N802
-                path = urllib.parse.urlparse(self.path).path
+                path = self.hud_target.path
+                if path == "/":
+                    body = read_ringside_html().encode("utf-8")
+                    send_response_body(
+                        self,
+                        HTTPStatus.OK,
+                        body,
+                        content_type="text/html; charset=utf-8",
+                    )
+                    return
+                frontend_assets = {
+                    "/ringside.css": (RINGSIDE_HTML_PATH.with_name("ringside.css"), "text/css; charset=utf-8"),
+                    "/ringside.js": (RINGSIDE_HTML_PATH.with_name("ringside.js"), JAVASCRIPT_CONTENT_TYPE),
+                    "/ringside-session.js": (RINGSIDE_SESSION_JS_PATH, JAVASCRIPT_CONTENT_TYPE),
+                    "/hud.js": (Path(__file__).resolve().parent / "hud" / "frontend" / "hud.js", JAVASCRIPT_CONTENT_TYPE),
+                    "/assets/ringside-mark.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-mark.svg", "image/svg+xml"),
+                    "/assets/ringside-live.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-live.svg", "image/svg+xml"),
+                    "/assets/ringside-attention.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-attention.svg", "image/svg+xml"),
+                }
+                if path in frontend_assets:
+                    self.serve_static(*frontend_assets[path])
+                    return
+                if path == "/healthz":
+                    # Open, so the CLI can tell a Ringside HUD from another server; it carries no data.
+                    send_json_response(self, {"service": "ringside"})
+                    return
+                if path.startswith("/k/"):
+                    self.serve_keyed_artifact(path)
+                    return
+                if not self.has_token():
+                    native = self.headers.get("Origin") in HUD_NATIVE_ORIGINS
+                    if path == "/api/models" and native and self.headers.get(RINGSIDE_TOKEN_HEADER) is None:
+                        send_json_response(self, server_ref.models_error_payload(RINGSIDE_OLD_APP_MESSAGE))
+                        return
+                    self.refuse_without_token()
+                    return
                 if path == "/api/viewer-ping":
                     server_ref.last_viewer_ping = time.monotonic()
                     self.send_response(HTTPStatus.NO_CONTENT)
@@ -5663,32 +6117,6 @@ class PersistentHudServer:
                         "seconds_since_viewer": None if last_ping is None else time.monotonic() - last_ping,
                     })
                     return
-                if path == "/":
-                    body = read_ringside_html().encode("utf-8")
-                    send_response_body(
-                        self,
-                        HTTPStatus.OK,
-                        body,
-                        content_type="text/html; charset=utf-8",
-                    )
-                    return
-                frontend_assets = {
-                    "/ringside.css": (RINGSIDE_HTML_PATH.with_name("ringside.css"), "text/css; charset=utf-8"),
-                    "/ringside.js": (RINGSIDE_HTML_PATH.with_name("ringside.js"), "text/javascript; charset=utf-8"),
-                    "/hud.js": (Path(__file__).resolve().parent / "hud" / "frontend" / "hud.js", "text/javascript; charset=utf-8"),
-                    "/assets/ringside-mark.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-mark.svg", "image/svg+xml"),
-                    "/assets/ringside-live.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-live.svg", "image/svg+xml"),
-                    "/assets/ringside-attention.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-attention.svg", "image/svg+xml"),
-                }
-                if path in frontend_assets:
-                    asset_path, content_type = frontend_assets[path]
-                    try:
-                        body = asset_path.read_bytes()
-                    except OSError:
-                        self.send_error(HTTPStatus.NOT_FOUND)
-                        return
-                    send_response_body(self, HTTPStatus.OK, body, content_type=content_type, no_store=True)
-                    return
                 if path == "/api/runs":
                     send_json_response(
                         self,
@@ -5700,46 +6128,10 @@ class PersistentHudServer:
                     )
                     return
                 if path == "/api/models":
-                    try:
-                        payload = build_models_api_payload(
-                            log_path=server_ref.model_log_path or (state_dir / "runs.jsonl"),
-                            default_log_path=server_ref.default_model_log_path,
-                            db_path=server_ref.model_db_path,
-                            notes_path=server_ref.model_notes_path,
-                        )
-                    except Exception as exc:
-                        payload = {
-                            "generated_at": utc_now_iso(),
-                            "columns": list(MODEL_SCOREBOARD_COLUMNS),
-                            "groups": [],
-                            "rollup": [],
-                            "error": str(exc) or exc.__class__.__name__,
-                        }
-                    send_json_response(self, payload)
+                    send_json_response(self, server_ref.models_payload())
                     return
                 if path == "/api/open-folder":
-                    query = urllib.parse.urlparse(self.path).query
-                    params = urllib.parse.parse_qs(query)
-                    name = (params.get("artifact") or [""])[0]
-                    run_id = (params.get("run") or [""])[0]
-                    artifact_root_dir = (state_dir / "artifacts").resolve()
-                    target = artifact_root_dir / "deliverables"
-                    if run_id:
-                        target = target / sanitize_artifact_name(run_id)
-                    if not target.exists():
-                        target = artifact_root_dir
-                    try:
-                        resolved = target.resolve()
-                        if resolved != artifact_root_dir and artifact_root_dir not in resolved.parents:
-                            self.send_error(HTTPStatus.NOT_FOUND)
-                            return
-                        if sys.platform == "darwin":
-                            subprocess.Popen(["open", str(resolved)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                            send_response_body(self, HTTPStatus.NO_CONTENT, b"", content_type="text/plain; charset=utf-8", no_store=True)
-                        else:
-                            self.send_error(HTTPStatus.NOT_IMPLEMENTED)
-                    except Exception:
-                        self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR)
+                    self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
                     return
                 if path == "/api/library":
                     # A run that died without cleanup must not sit "live"
@@ -5752,7 +6144,7 @@ class PersistentHudServer:
                     )
                     return
                 if path.startswith("/artifacts/"):
-                    if not serve_artifact_path(self, artifact_root, path):
+                    if not serve_artifact_path(self, self.artifact_root, path):
                         self.send_error(HTTPStatus.NOT_FOUND)
                     return
                 if path.startswith("/logs/"):
@@ -5778,8 +6170,48 @@ class PersistentHudServer:
                     return
                 self.send_error(HTTPStatus.NOT_FOUND)
 
-            def log_message(self, _format: str, *_args: Any) -> None:
-                return
+            def do_POST(self) -> None:  # noqa: N802
+                path = self.hud_target.path
+                if path not in ("/api/session", "/api/launch", "/api/open-folder"):
+                    self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+                    return
+                if path == "/api/session":
+                    self.start_session()
+                    return
+                if not self.has_token():
+                    self.refuse_without_token()
+                    return
+                if path == "/api/launch":
+                    send_json_response(self, {"code": self.access.mint_launch_code()})
+                    return
+                if self.headers.get("Origin") is None:
+                    send_response_body(self, HTTPStatus.FORBIDDEN, b"forbidden", content_type="text/plain; charset=utf-8")
+                    return
+                self.open_deliverables_folder()
+
+            def open_deliverables_folder(self) -> None:
+                """Open one run's folder directly under artifacts/deliverables, never a link or the root."""
+                params = urllib.parse.parse_qs(self.hud_target.query)
+                run_id = (params.get("run") or [""])[0]
+                deliverables = state_dir / "artifacts" / "deliverables"
+                name = sanitize_artifact_name(run_id) if run_id else ""
+                try:
+                    found = bool(name) and stat.S_ISDIR(os.lstat(deliverables / name).st_mode)
+                except OSError:
+                    found = False
+                if not found:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                if sys.platform != "darwin":
+                    self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+                    return
+                try:
+                    target = deliverables.resolve() / name
+                    subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception:
+                    self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                send_response_body(self, HTTPStatus.NO_CONTENT, b"", content_type="text/plain; charset=utf-8", no_store=True)
 
         try:
             self.httpd = ReusableThreadingHTTPServer(("127.0.0.1", preferred_port), Handler)
@@ -5789,24 +6221,38 @@ class PersistentHudServer:
                 "that port is already in use. Use --port to choose another port."
             ) from exc
         self.port = int(self.httpd.server_address[1])
+        # Written only after the bind: only the HUD holding this port may name its token.
+        token_path = hud_token_path(self.port)
+        try:
+            token_path.parent.mkdir(parents=True, exist_ok=True)
+            write_private_file(token_path, self.access.token)
+        except OSError as exc:
+            print(
+                f"Ringside could not write {token_path} ({exc}); "
+                "`ringer.py hud` cannot open signed-in tabs until it can.",
+                file=sys.stderr,
+                flush=True,
+            )
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="ringer-hud", daemon=True)
         self.thread.start()
         url = f"http://127.0.0.1:{self.port}"
         if self.open_viewer:
-            with contextlib.suppress(Exception):
-                webbrowser.open(url)
-        print(f"Ringside: {url}", flush=True)
+            open_launch_page(self.port, launch_link(url, self.access.mint_launch_code()))
+        print(f"Ringside: {terminal_link(url, self.access.mint_launch_code)}", flush=True)
         return self.port
 
     def start_background(self) -> int:
         return self.start()
 
     def stop(self) -> None:
-        if self.httpd is not None:
-            self.httpd.shutdown()
-            self.httpd.server_close()
-        if self.thread is not None:
-            self.thread.join(timeout=2)
+        stop_serving(self.httpd, self.thread)
+        if self.port is None:
+            return
+        # Another HUD may have bound this port since; its file is not ours to remove.
+        if read_hud_token(self.port) == self.access.token:
+            with contextlib.suppress(OSError):
+                hud_token_path(self.port).unlink()
+        remove_launch_pages(self.port)
 
 
 class Dashboard:
@@ -5817,23 +6263,30 @@ class Dashboard:
         hud_app_path: Path | None = None,
         force_browser: bool = False,
         open_viewer: bool = True,
+        config_path: Path | None = None,
     ) -> None:
         self.state_path = state_path
+        self.config_path = config_path
         self.preferred_port = preferred_port
         self.hud_app_path = hud_app_path
         self.force_browser = force_browser
         self.open_viewer = open_viewer
+        # In memory only: the browser tab this process opens is the one reader.
+        self.access = LocalServerAccess()
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
         self.port: int | None = None
 
     def start(self) -> int:
         state_path = self.state_path
-        artifact_root = state_path.parent.parent / "artifacts"
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(LocalServerHandler):
+            hud_all_paths = True
+            access = self.access
+            artifact_root = state_path.parent.parent / "artifacts"
+
             def do_GET(self) -> None:  # noqa: N802
-                path = urllib.parse.urlparse(self.path).path
+                path = self.hud_target.path
                 if path == "/":
                     body = read_dashboard_html().encode("utf-8")
                     send_response_body(
@@ -5842,6 +6295,15 @@ class Dashboard:
                         body,
                         content_type="text/html; charset=utf-8",
                     )
+                    return
+                if path == "/ringside-session.js":
+                    self.serve_static(RINGSIDE_SESSION_JS_PATH, JAVASCRIPT_CONTENT_TYPE)
+                    return
+                if path.startswith("/k/"):
+                    self.serve_keyed_artifact(path)
+                    return
+                if not self.has_token():
+                    self.refuse_without_token()
                     return
                 if path == "/state.json":
                     try:
@@ -5871,12 +6333,15 @@ class Dashboard:
                         no_store=True,
                     )
                     return
-                if serve_artifact_path(self, artifact_root, path):
+                if serve_artifact_path(self, self.artifact_root, path):
                     return
                 self.send_error(HTTPStatus.NOT_FOUND)
 
-            def log_message(self, _format: str, *_args: Any) -> None:
-                return
+            def do_POST(self) -> None:  # noqa: N802
+                if self.hud_target.path != "/api/session":
+                    self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+                    return
+                self.start_session()
 
         last_error: OSError | None = None
         for port in range(self.preferred_port, self.preferred_port + 50):
@@ -5896,20 +6361,22 @@ class Dashboard:
         # run path) is what the human watches. Only --browser opens this
         # per-run page directly; the parked Tauri app is never auto-launched.
         if self.open_viewer and self.force_browser:
-            open_in_browser(url)
+            open_launch_page(self.port, launch_link(url, self.access.mint_launch_code()))
         # The persistent hud (:8700) is the one watch surface; this per-run
         # server is an internal state/log feed. Only advertise it when the
         # user explicitly chose the per-run page with --browser.
         if self.force_browser:
-            print(f"Dashboard: {url}", flush=True)
+            print(f"Dashboard: {terminal_link(url, self.access.mint_launch_code)}", flush=True)
+            # A closed tab cannot sign in again: the token lives only in this process.
+            # Ringside on the same state dir shows this run and can always sign in.
+            config_flag = f" --config {shlex.quote(str(self.config_path))}" if self.config_path is not None else ""
+            print(f"Closed the Dashboard tab? Open this run in Ringside: ./ringer.py{config_flag} hud", flush=True)
         return self.port
 
     def stop(self) -> None:
-        if self.httpd is not None:
-            self.httpd.shutdown()
-            self.httpd.server_close()
-        if self.thread is not None:
-            self.thread.join(timeout=2)
+        stop_serving(self.httpd, self.thread)
+        if self.port is not None:
+            remove_launch_pages(self.port)
 
 
 class EvalLogger:
@@ -8870,6 +9337,7 @@ class RingerRunner:
                 preferred_port=config.dashboard_port_base,
                 hud_app_path=config.hud_app_path,
                 force_browser=force_browser,
+                config_path=config.path,
             )
             if dashboard_enabled
             else None
@@ -10960,16 +11428,167 @@ async def run_manifest(
 
 
 def hud_is_alive(port: int) -> bool:
+    base = f"http://127.0.0.1:{port}"
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/runs", timeout=0.4) as response:
+        with urllib.request.urlopen(f"{base}/healthz", timeout=0.4) as response:
+            return response.status == 200 and json.load(response).get("service") == "ringside"
+    except urllib.error.HTTPError as exc:
+        if exc.code != HTTPStatus.NOT_FOUND:
+            return False
+    except Exception:
+        return False
+    # HUDs from before /healthz answer it with 404 and still serve /api/runs without a token.
+    try:
+        with urllib.request.urlopen(f"{base}/api/runs", timeout=0.4) as response:
             return response.status == 200
     except Exception:
         return False
 
 
+def hud_api_request(port: int, path: str, *, method: str = "GET") -> urllib.request.Request:
+    """A request to the local HUD on port, signed with that port's token when its file is readable."""
+    token = read_hud_token(port)
+    headers = {RINGSIDE_TOKEN_HEADER: token} if token else {}
+    return urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers, method=method)
+
+
+def mint_launch_code(port: int) -> str | None:
+    """A one-time sign-in code from the HUD on port; None when it cannot give one (an older HUD, no token file)."""
+    if read_hud_token(port) is None:
+        return None  # No request: the HUD refuses it without the token.
+    try:
+        request = hud_api_request(port, "/api/launch", method="POST")
+        with urllib.request.urlopen(request, timeout=1) as response:
+            code = json.load(response).get("code")
+    except Exception:
+        return None
+    return code if isinstance(code, str) and code else None
+
+
+def launch_link(url: str, code: str) -> str:
+    return f"{url}/#launch={code}"
+
+
+def launch_page_dir() -> Path:
+    """Where a launch page goes: a folder the default browser can read a file from.
+
+    The page is written 0600, so the folder only has to let the browser in; where the
+    folder cannot keep that mode, write_launch_page moves the page to the ringer home. Snap and
+    Flatpak browsers, Ubuntu's default Firefox among them, cannot read hidden folders
+    such as ~/.ringer, but both can read the download folder, so Linux uses that when
+    it exists. Passing the one-time URL to xdg-open instead would put the code in a
+    process list any local account can read before the tab redeems it.
+    """
+    if sys.platform.startswith("linux"):
+        home = Path.home()
+        try:
+            named = subprocess.run(
+                ["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True, timeout=2, check=False
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            named = ""  # No xdg-user-dirs; try the usual name.
+        # xdg-user-dir prints the home folder itself when no download folder is set.
+        for candidate in ([Path(named)] if named else []) + [home / "Downloads"]:
+            if candidate != home and candidate.is_dir():
+                return candidate
+    return ringer_home()
+
+
+def launch_page_name(port: int) -> str:
+    return f"ringside-open-{port}.html"
+
+
+def launch_page_path(port: int) -> Path:
+    """The launch page for the server on port."""
+    return launch_page_dir() / launch_page_name(port)
+
+
+def remove_launch_pages(port: int) -> None:
+    """Remove the launch page for port from both folders write_launch_page may have used."""
+    for folder in {launch_page_dir(), ringer_home()}:
+        with contextlib.suppress(OSError):
+            (folder / launch_page_name(port)).unlink()
+
+
+def file_is_private(path: Path) -> bool:
+    """Whether path, as written, is a regular file only this account can read.
+
+    Measured on the file, not assumed from the mode it was created with: a WSL /mnt/c
+    drive reports every file as 0777 whatever mode was asked for. POSIX only: off Linux the
+    page is already in the ringer home, so write_launch_page never asks.
+    """
+    info = os.lstat(path)
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
+
+
+def write_launch_page(port: int, text: str) -> Path:
+    """Write the launch page where the browser can read it, falling back to the ringer home
+    when that folder cannot keep it private; returns the page written."""
+    page = launch_page_path(port)
+    page.parent.mkdir(parents=True, exist_ok=True)
+    write_private_file(page, text)
+    fallback = ringer_home() / page.name
+    if page == fallback or file_is_private(page):
+        return page
+    # A download folder linked into /mnt/c, say: any local account could read the code there.
+    page.unlink()
+    print(
+        f"Ringside: {page.parent} cannot keep the launch page private, so it is in {fallback.parent} instead. "
+        "A snap or Flatpak browser cannot open it there; use the printed link.",
+        file=sys.stderr,
+        flush=True,
+    )
+    fallback.parent.mkdir(parents=True, exist_ok=True)
+    write_private_file(fallback, text)
+    return fallback
+
+
+def open_launch_page(port: int, link: str) -> None:
+    """Open a one-time link through a private file, so the code never shows in a process list."""
+    href = html_escape(link, quote=True)
+    script_link = json.dumps(link).replace("<", "\\u003c")
+    text = (
+        '<!doctype html>\n<meta charset="utf-8">\n<meta name="referrer" content="no-referrer">\n'
+        f'<meta http-equiv="refresh" content="0;url={href}">\n<title>Opening Ringside</title>\n'
+        f"<script>location.replace({script_link});</script>\n"
+        f'<p><a href="{href}">Open Ringside</a></p>\n'
+    )
+    try:
+        page = write_launch_page(port, text)
+    except OSError as exc:
+        print(f"Ringside could not write its launch page ({exc}); open the printed link instead.",
+              file=sys.stderr, flush=True)
+        return
+    # A path, not a file:// URI: wslview and Firefox both handle a plain path.
+    open_in_browser(str(page))
+
+
+def terminal_link(url: str, mint: Callable[[], str | None]) -> str:
+    """A one-time sign-in link on an interactive terminal, the plain URL anywhere else.
+
+    A terminal belongs to its owner. Pipes and hud.log do not: hud.log is created
+    with the default umask, so other accounts can often read it.
+    """
+    if sys.stdout is None or not sys.stdout.isatty():
+        return url
+    code = mint()
+    return launch_link(url, code) if code else url
+
+
+def open_ringside(port: int) -> None:
+    """Open a signed-in tab, or the plain URL when the HUD cannot sign one in (an older HUD)."""
+    url = f"http://127.0.0.1:{port}"
+    code = mint_launch_code(port)
+    if code is None:
+        open_in_browser(url)
+    else:
+        open_launch_page(port, launch_link(url, code))
+
+
 def open_in_browser(url: str) -> None:
     # `open` is the reliable path on macOS; webbrowser can silently no-op
     # depending on how the session was launched (observed during demo prep).
+    # url may also be a local file path (the launch page).
     try:
         if sys.platform == "darwin":
             subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -11053,6 +11672,9 @@ def start_hud_update_maintenance(
                 disk_head = current_repo_head(repo, runner=runner)
                 if not hud_should_restart(recorded_running_head, disk_head, result):
                     continue
+                # The re-exec'd HUD starts with a new token and open tabs sign in again. An open
+                # tab can still send this token to whatever binds the port while it is free, but
+                # a new token means a token captured that way is never accepted afterwards.
                 server.stop()
                 next_env = dict(env)
                 next_env["RINGER_SELF_UPDATED"] = "1"
@@ -11079,8 +11701,8 @@ def start_hud_update_maintenance(
 
 def hud_viewer_seconds_since_ping(port: int) -> float | None:
     """Read the viewer heartbeat, allowing older HUDs to fail the lookup."""
-    url = f"http://127.0.0.1:{port}/api/viewer-status"
-    with urllib.request.urlopen(url, timeout=1) as response:
+    request = hud_api_request(port, "/api/viewer-status")
+    with urllib.request.urlopen(request, timeout=1) as response:
         value = json.load(response).get("seconds_since_viewer")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
@@ -11104,14 +11726,20 @@ def ensure_hud_running(config: AppConfig, *, open_browser: bool) -> None:
     """
     port = config.hud_port
     url = f"http://127.0.0.1:{port}"
+    # Test runs and CI set this so a run never leaves a detached HUD behind.
+    if os.environ.get("RINGER_NO_HUD") == "1":
+        print(f"Ringside: {url} (not started: RINGER_NO_HUD=1)", flush=True)
+        return
     already_alive = hud_is_alive(port)
     if not already_alive:
         log_path = config.state_dir / "hud.log"
+        # The HUD must watch the same state dir as this run, so pass an explicit --config on.
+        config_args = ["--config", str(config.path)] if config.path is not None else []
         with contextlib.suppress(Exception):
             log_path.parent.mkdir(parents=True, exist_ok=True)
             with log_path.open("ab") as log_file:
                 subprocess.Popen(
-                    [sys.executable, str(Path(__file__).resolve()), "hud", "--no-open", "--port", str(port)],
+                    [sys.executable, str(Path(__file__).resolve()), *config_args, "hud", "--no-open", "--port", str(port)],
                     stdout=log_file,
                     stderr=log_file,
                     stdin=subprocess.DEVNULL,
@@ -11123,8 +11751,8 @@ def ensure_hud_running(config: AppConfig, *, open_browser: bool) -> None:
             time.sleep(0.15)
     if open_browser and not already_alive and hud_is_alive(port):
         if not (config.reuse_open_tab and hud_has_recent_viewer(port)):
-            open_in_browser(url)
-    print(f"Ringside: {url}", flush=True)
+            open_ringside(port)
+    print(f"Ringside: {terminal_link(url, lambda: mint_launch_code(port))}", flush=True)
 
 
 def run_persistent_hud(
@@ -11139,9 +11767,9 @@ def run_persistent_hud(
                 "(not opening another; use --force-open to open one anyway)"
             )
             return 0
-        print(f"Ringside is already running: {url}")
+        print(f"Ringside is already running: {terminal_link(url, lambda: mint_launch_code(chosen_port))}")
         if open_viewer:
-            open_in_browser(url)
+            open_ringside(chosen_port)
         return 0
     server = PersistentHudServer(
         config.state_dir,
@@ -11153,20 +11781,31 @@ def run_persistent_hud(
     repo_dir = Path(__file__).resolve().parent
     running_head = current_repo_head(repo_dir)
     server.update_status = self_update_dashboard_status(config.state_dir, repo_dir)
-    server.start()
-    start_hud_update_maintenance(
-        config,
-        server,
-        recorded_running_head=running_head,
-        repo_dir=repo_dir,
-    )
+
+    def stop_like_ctrl_c(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    # The HUD `run` starts is detached, so no Ctrl-C reaches it: kill and shutdown send SIGTERM.
+    # Stop through the same cleanup, or its token file and launch page outlive it.
+    # Only the main thread may set a handler.
+    handles_sigterm = threading.current_thread() is threading.main_thread()
+    previous_sigterm = signal.signal(signal.SIGTERM, stop_like_ctrl_c) if handles_sigterm else None
     try:
+        server.start()
+        start_hud_update_maintenance(
+            config,
+            server,
+            recorded_running_head=running_head,
+            repo_dir=repo_dir,
+        )
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:
         print("\nRingside stopped.")
         return 0
     finally:
+        if handles_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         server.stop()
 
 

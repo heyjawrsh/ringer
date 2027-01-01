@@ -10,6 +10,7 @@ fn main() {
         (dashboard_dir.join("ringside.html"), "index.html"),
         (dashboard_dir.join("ringside.css"), "ringside.css"),
         (dashboard_dir.join("ringside.js"), "ringside.js"),
+        (dashboard_dir.join("ringside-session.js"), "ringside-session.js"),
         (
             dashboard_dir.join("assets/ringside-mark.svg"),
             "assets/ringside-mark.svg",
