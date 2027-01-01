@@ -2221,6 +2221,19 @@ class VerifyResult:
     missing_files: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class AttemptModels:
+    """The model the harness reported for an attempt and the one the manifest
+    or config resolved for it."""
+
+    reported: str | None
+    resolved: str
+
+    @property
+    def mismatch(self) -> bool:
+        return bool(self.reported and self.resolved and self.reported != self.resolved)
+
+
 class ProcessTree:
     @staticmethod
     def read() -> tuple[dict[int, list[int]], dict[int, str]]:
@@ -8945,24 +8958,26 @@ class RingerRunner:
                         runtime.last_check_timed_out = verify.check_timed_out
                         runtime.last_check_output = verify.raw_output_excerpt
                     duration_ms = int((time.monotonic() - attempt_started) * 1000)
-                    if verdict == "PASS":
-                        # The row is written once the pass-time steps are done, so a
-                        # refused log there leaves an ERROR row that agrees with the state.
-                        try:
+                    # The identity line goes in before the harvest so the harvested
+                    # log carries it. The row is written once the pass-time steps are
+                    # done, so a refused log in any step leaves an ERROR row that
+                    # agrees with the state.
+                    try:
+                        self._append_identity_line(runtime, worker)
+                        if verdict == "PASS":
                             self._harvest_deliverables_on_pass(runtime)
                             with self.lock:
                                 runtime.status = "pass"
                                 runtime.final_verdict = verdict
                                 runtime.ended_at_monotonic = time.monotonic()
                             await self._cleanup_worktree_on_pass(runtime)
-                        except WorkerLogRefused as exc:
-                            worker = dataclass_replace(worker, error=exc.task_error())
-                            verdict = verdict_for(worker, verify)
-                            raise
-                        finally:
-                            self._log_attempt(runtime, current_spec, retrying, worker, verify, verdict, duration_ms)
-                        return
-                    self._log_attempt(runtime, current_spec, retrying, worker, verify, verdict, duration_ms)
+                            return
+                    except WorkerLogRefused as exc:
+                        worker = dataclass_replace(worker, error=exc.task_error())
+                        verdict = verdict_for(worker, verify)
+                        raise
+                    finally:
+                        self._log_attempt(runtime, current_spec, retrying, worker, verify, verdict, duration_ms)
                     if attempt < max_attempts and verdict in {"FAIL", "TIMEOUT"}:
                         failure_context = build_failure_context(runtime.log_path, verify.raw_output_excerpt)
                         current_spec = (
@@ -9393,43 +9408,26 @@ class RingerRunner:
         verdict: str,
         duration_ms: int,
     ) -> None:
-        engine = self.config.engines.get(runtime.task.engine)
-        resolved_model = resolved_task_model(
-            runtime.task,
-            engine,
-            runtime.last_worker_command,
-        )
-        reported_model = model_log_text(worker.reported_model) or None
-        mismatch = bool(reported_model and resolved_model and reported_model != resolved_model)
-        stamped_model = reported_model or resolved_model
-        expected_model = resolved_model if mismatch else None
-        # A refused log write still gets this attempt's row, as an ERROR, and
-        # is raised after it so the task ends the same way.
+        models = self._attempt_models(runtime, worker)
+        stamped_model = models.reported or models.resolved
+        expected_model = models.resolved if models.mismatch else None
+        # A refused steering line still gets this attempt's row, as an ERROR,
+        # and is raised after it so the task ends the same way.
         refusal: WorkerLogRefused | None = None
-        if mismatch:
-            try:
-                append_worker_log(
-                    runtime.log_path,
-                    f"[ringer.py] identity: harness reported {reported_model} "
-                    f"but manifest/config expected {resolved_model}\n",
-                )
-            except WorkerLogRefused as exc:
-                refusal = exc
-        if refusal is None:
-            try:
-                self._write_steering_observation(
-                    runtime,
-                    resolved_model=stamped_model,
-                    retrying=retrying,
-                    worker=worker,
-                    verify=verify,
-                    verdict=verdict,
-                    duration_ms=duration_ms,
-                )
-            except WorkerLogRefused as exc:
-                refusal = exc
-            except Exception:
-                pass
+        try:
+            self._write_steering_observation(
+                runtime,
+                resolved_model=stamped_model,
+                retrying=retrying,
+                worker=worker,
+                verify=verify,
+                verdict=verdict,
+                duration_ms=duration_ms,
+            )
+        except WorkerLogRefused as exc:
+            refusal = exc
+        except Exception:
+            pass
         if refusal is not None:
             worker = dataclass_replace(worker, error=refusal.task_error())
             verdict = verdict_for(worker, verify)
@@ -9467,7 +9465,7 @@ class RingerRunner:
                 "notes": "\n".join(notes_parts),
                 "orchestrator": self.identity,
                 "model": stamped_model,
-                "reported_model": reported_model,
+                "reported_model": models.reported,
                 "expected_model": expected_model,
                 "reasoning_effort": reasoning_effort,
                 "task_type": runtime.task.task_type,
@@ -9476,6 +9474,27 @@ class RingerRunner:
         )
         if refusal is not None:
             raise refusal
+
+    def _attempt_models(self, runtime: TaskRuntime, worker: WorkerResult) -> AttemptModels:
+        return AttemptModels(
+            reported=model_log_text(worker.reported_model) or None,
+            resolved=resolved_task_model(
+                runtime.task,
+                self.config.engines.get(runtime.task.engine),
+                runtime.last_worker_command,
+            ),
+        )
+
+    def _append_identity_line(self, runtime: TaskRuntime, worker: WorkerResult) -> None:
+        """Note in the worker log a harness that reported another model than
+        the one expected. Raises WorkerLogRefused like append_worker_log."""
+        models = self._attempt_models(runtime, worker)
+        if models.mismatch:
+            append_worker_log(
+                runtime.log_path,
+                f"[ringer.py] identity: harness reported {models.reported} "
+                f"but manifest/config expected {models.resolved}\n",
+            )
 
     def _write_steering_observation(
         self,

@@ -443,6 +443,8 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                 os.mkfifo(log_path)
             else:
                 log_path.write_bytes(b"regular log\n")
+                # An execute bit, which no umask gives a freshly written copy.
+                log_path.chmod(0o740)
                 os.utime(log_path, ns=(1_000_000_000 * 10**9, 1_000_000_000 * 10**9))
 
         # FIFO was already skipped before the fix (is_file() is false for it).
@@ -457,6 +459,7 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                 if kind == "regular":
                     self.assertEqual(target.read_bytes(), b"regular log\n")
                     self.assertEqual(target.stat().st_mtime_ns, runtime.log_path.stat().st_mtime_ns)
+                    self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o740)
                     self.assertEqual([item["name"] for item in runtime.deliverables], ["worker.log"])
                     continue
                 self.assertFalse(target.exists())
@@ -483,12 +486,22 @@ class WorkerLogNoFollowTests(unittest.TestCase):
             self.assert_sentinel_untouched_and_unharvested(root, sentinel)
 
     def test_refused_log_after_a_passed_check_leaves_one_error_row(self):
-        # The identity line is refused after the pass-time harvest; the copy
-        # failure line is refused inside it.
-        for reported_model, copy_fails in ((None, True), ("other-model", False)):
-            with self.subTest(reported_model=reported_model), tempfile.TemporaryDirectory() as temp:
+        # The identity line is refused before the pass-time harvest, the copy
+        # failure line inside it and the steering failure line after it.
+        cases = (
+            ("copy failure", None, True, False),
+            ("identity", "other-model", False, False),
+            ("steering failure", None, False, True),
+        )
+        for refused_line, reported_model, copy_fails, steering_fails in cases:
+            with self.subTest(refused_line=refused_line), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
-                runner, runtime, sentinel = self.runner_with_planted_log(root)
+                config_extra = ()
+                if steering_fails:
+                    (root / "steering").mkdir()
+                    (root / "steering" / "observations").write_text("a file, so the observation cannot be written\n")
+                    config_extra = ("[steering]", f'dir = {json.dumps(str(root / "steering"))}')
+                runner, runtime, sentinel = self.runner_with_planted_log(root, config_extra=config_extra)
                 runtime.task = dataclasses.replace(runtime.task, model="expected-model")
                 (runtime.taskdir / "done.txt").write_text("done\n")
                 worker = ringer.WorkerResult(0, False, None, reported_model=reported_model)
@@ -503,6 +516,31 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                 self.assertIn("worker_error=worker log refused (symlink)", rows[0]["notes"])
                 self.assertEqual((runtime.status, runtime.final_verdict), ("fail", "ERROR"))
                 self.assertEqual(sentinel.read_bytes(), b"outside\n")
+
+    def test_model_mismatch_identity_line_reaches_the_worker_log_before_it_is_harvested(self):
+        identity_line = "[ringer.py] identity: harness reported other-model but manifest/config expected expected-model\n"
+        for check, verdict in (("true", "PASS"), ("false", "FAIL")):
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                runner, runtime, _ = self.runner_with_planted_log(root, expect_files=("done.txt", "worker.log"))
+                runtime.log_path.unlink()
+                runtime.log_path.write_bytes(b"worker output\n")
+                runtime.task = dataclasses.replace(runtime.task, model="expected-model", check=check, max_attempts=1)
+                (runtime.taskdir / "done.txt").write_text("done\n")
+                worker = ringer.WorkerResult(0, False, None, reported_model="other-model")
+                with mock.patch.object(runner, "_run_worker", mock.AsyncMock(return_value=worker)):
+                    asyncio.run(runner._run_task(runtime))
+                runner.logger.close()
+                rows = [json.loads(line) for line in (root / "eval.jsonl").read_text().splitlines()]
+                self.assertEqual([(row["verdict"], row["reported_model"], row["expected_model"]) for row in rows],
+                                 [(verdict, "other-model", "expected-model")])
+                self.assertEqual(runtime.log_path.read_text().count(identity_line), 1)
+                harvested = ringer.artifact_deliverables_dir(runner.config.state_dir, runner.run_id,
+                                                             runtime.task.key) / "worker.log"
+                if verdict == "PASS":
+                    self.assertEqual(harvested.read_text(), "worker output\n" + identity_line)
+                else:
+                    self.assertFalse(harvested.exists())
 
     def test_renderer_shows_a_planted_log_link_not_its_target(self):
         with tempfile.TemporaryDirectory() as temp:
