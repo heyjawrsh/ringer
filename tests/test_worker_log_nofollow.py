@@ -148,7 +148,8 @@ def run_driver(root):
     procs = []
     original_tee = ringer.RingerRunner._tee_stream
 
-    async def failing_tee(self, proc, log_fh, capture):
+    # Fork: _tee_stream also takes the pty handle and token settings; pass them on.
+    async def failing_tee(self, proc, log_fh, capture, *args, **kwargs):
         procs.append(proc)
         if kind == "floodfault":
             # Let the flood fill the stream buffer until asyncio pauses the pipe.
@@ -163,7 +164,7 @@ def run_driver(root):
             def flush(self):
                 raise OSError(errno.ENOSPC, "injected output flush failure")
 
-        await original_tee(self, proc, BrokenLog(), capture)
+        await original_tee(self, proc, BrokenLog(), capture, *args, **kwargs)
 
     original_fdopen = os.fdopen
     closed_fds = []
@@ -186,6 +187,10 @@ def run_driver(root):
                 raise OSError(errno.ENOSPC, "injected log close failure")
 
         return CloseFailure()
+
+    # Fork: workers get a pty, so only its no-pty fallback has the pipe a grandchild can hold.
+    if os.environ.get("LOG_TEST_GRANDCHILD"):
+        mock.patch("pty.openpty", side_effect=OSError("no pty")).start()
 
     tee = failing_tee if kind in ("writefault", "flushfault", "floodfault") else original_tee
     with mock.patch.object(ringer.os, "fdopen", fdopen), mock.patch.object(
@@ -519,7 +524,8 @@ class WorkerLogNoFollowTests(unittest.TestCase):
 
     def test_model_mismatch_identity_line_reaches_the_worker_log_before_it_is_harvested(self):
         identity_line = "[ringer.py] identity: harness reported other-model but manifest/config expected expected-model\n"
-        for check, verdict in (("true", "PASS"), ("false", "FAIL")):
+        # Fork: a check that fails without a word is recorded as CRASHED, so this one says FAIL.
+        for check, verdict in (("true", "PASS"), ("echo FAIL; false", "FAIL")):
             with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 runner, runtime, _ = self.runner_with_planted_log(root, expect_files=("done.txt", "worker.log"))
