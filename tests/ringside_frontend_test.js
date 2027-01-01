@@ -3,12 +3,15 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
-const source = fs.readFileSync(
-  path.join(__dirname, "../dashboard/ringside.js"),
-  "utf8",
+// Loaded in the pages' order: the session first, then the app that uses it.
+const sources = ["ringside-session.js", "ringside.js"].map((name) =>
+  fs.readFileSync(path.join(__dirname, "../dashboard", name), "utf8"),
 );
+const SESSION = { token: "tok", artifact_key: "key123" };
 
-function environment(payload, native = false) {
+// auth.accept: the only token the fake server takes (none: no check).
+// auth.hash: the page's location.hash. auth.hudTokens: what hudToken returns, in turn.
+function environment(payload, native = false, auth = {}) {
   class Element {
     constructor() {
       this.html = "";
@@ -71,7 +74,10 @@ function environment(payload, native = false) {
   const elements = new Map(),
     docEvents = {},
     timers = [],
-    calls = [];
+    calls = [],
+    requests = [],
+    replaced = [],
+    stored = new Map();
   const el = (id) => {
     if (!elements.has(id)) elements.set(id, new Element());
     return elements.get(id);
@@ -100,6 +106,7 @@ function environment(payload, native = false) {
           artifactURL: () => "http://asset.localhost/preview",
           readLog: async () => "native log",
           resize: async (w, h) => calls.push([w, h]),
+          hudToken: async () => auth.hudTokens.shift(),
           hide() {},
           onRuns: (fn) => {
             applyNative = fn;
@@ -107,37 +114,55 @@ function environment(payload, native = false) {
         },
       }
     : { location: { href: "http://127.0.0.1:9876/" } };
-  vm.runInNewContext(
-    source,
-    {
-      document,
-      window,
-      URL,
-      localStorage: { getItem: () => null, setItem() {} },
-      setInterval: (fn, ms) => timers.push({ fn, ms }),
-      fetch: async (url) => {
-        calls.push(url);
-        const resource = String(url).replace(/^http:\/\/127\.0\.0\.1:9876/, "");
-        const value = await payload[resource];
-        if (value instanceof Error) throw value;
-        return {
-          ok: value !== undefined,
-          status: value === undefined ? 404 : 200,
-          json: async () => value,
-          text: async () => String(value),
-        };
-      },
-      console,
-      Date,
-      Map,
-      Set,
+  const context = vm.createContext({
+    document,
+    window,
+    URL,
+    location: { hash: auth.hash || "", pathname: "/", search: "" },
+    history: { replaceState: (...args) => replaced.push(args) },
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: {
+      getItem: (key) => stored.get(key) ?? null,
+      setItem: (key, value) => stored.set(key, value),
     },
-    { timeout: 1000 },
-  );
+    setInterval: (fn, ms) => timers.push({ fn, ms }),
+    fetch: async (url, options = {}) => {
+      calls.push(url);
+      const headers = options.headers || {};
+      requests.push({ url: String(url), headers, method: options.method || "GET" });
+      const resource = String(url).replace(/^http:\/\/127\.0\.0\.1:9876/, "");
+      if (resource === "/api/session") {
+        const ok = JSON.parse(options.body).code === "good-code";
+        return { ok, status: ok ? 200 : 403, json: async () => SESSION };
+      }
+      if (auth.accept && headers["X-Ringside-Token"] !== auth.accept)
+        return { ok: false, status: 401, json: async () => ({}) };
+      const value = await payload[resource];
+      if (value instanceof Error) throw value;
+      return {
+        ok: value !== undefined,
+        status: value === undefined ? 404 : 200,
+        json: async () => value,
+        text: async () => String(value),
+      };
+    },
+    console,
+    Date,
+    Map,
+    Set,
+    JSON,
+    Promise,
+    String,
+  });
+  for (const source of sources)
+    vm.runInContext(source, context, { timeout: 1000 });
   return {
     el,
     timers,
     calls,
+    requests,
+    replaced,
+    stored,
     click: (dataset) =>
       docEvents.click({ target: { closest: () => ({ dataset }) } }),
     input: (id, value) => el(id).events.input({ target: { value } }),
@@ -245,8 +270,16 @@ const data = {
   "/logs/release/redirect": "\x1b[31mraw <worker> log\x1b[0m",
 };
 (async () => {
-  const env = environment(data);
+  const env = environment(data, false, {
+    accept: "tok",
+    hash: "#launch=good-code",
+  });
   await settle();
+  // The launch code is traded once and dropped from the address bar.
+  assert.equal(env.replaced.length, 1);
+  assert.deepEqual(JSON.parse(env.stored.get("ringside-session")), SESSION);
+  const ping = env.requests.find((r) => r.url === "/api/viewer-ping");
+  assert.equal(ping.headers["X-Ringside-Token"], "tok");
   assert.match(env.el("task-inspector").innerHTML, /Retrying · attempt 2 of 3/);
   assert.match(
     env.el("task-inspector").innerHTML,
@@ -281,8 +314,12 @@ const data = {
   assert.match(env.el("frame-wrap").children[0].srcdoc, /saved version/);
   assert.match(
     env.el("frame-wrap").children[0].srcdoc,
-    /base href="http:\/\/127\.0\.0\.1:9876\/artifacts\/versions\/release-v1.html" target="_blank"/,
+    /base href="http:\/\/127\.0\.0\.1:9876\/k\/key123\/artifacts\/versions\/release-v1.html" target="_blank"/,
   );
+  // The server answers GET with 405: opening a folder is a POST, so a link or an image cannot trigger it.
+  await env.el("open-folder").onclick();
+  const openFolder = env.requests.find((r) => r.url.startsWith("/api/open-folder"));
+  assert.equal(openFolder.method, "POST");
   env.timers.find((t) => t.ms === 2000).fn();
   await settle();
   assert.equal(
@@ -303,9 +340,21 @@ const data = {
     tasks: [{ key: "old task", status: "pass" }],
   };
   data["/api/runs"] = { runs: [run, history] };
-  const native = environment(data, true);
+  // A restarted HUD has a new token: the app re-reads it once after a 401.
+  const native = environment(data, true, {
+    accept: "new",
+    hudTokens: ["old", "new"],
+  });
   native.nativeRuns();
   await settle();
+  assert.ok(
+    native.requests.some(
+      (r) =>
+        r.url === "http://127.0.0.1:9876/api/runs" &&
+        r.headers["X-Ringside-Token"] === "new",
+    ),
+  );
+  assert.ok(!native.requests.some((r) => r.url.endsWith("/api/viewer-ping")));
   assert.equal(native.el("compact-panel").hidden, false);
   assert.match(native.el("compact-runs").innerHTML, /Release/);
   native.nativeRuns([]);
@@ -340,6 +389,10 @@ const data = {
   await settle();
   assert.match(empty.el("run-picker").innerHTML, /No runs yet/);
   assert.equal(empty.el("open-folder").disabled, true);
+  const signedOut = environment(data, false, { accept: "tok" });
+  await settle();
+  assert.match(signedOut.el("runs-error").textContent, /Signed out of Ringside/);
+  assert.equal(signedOut.replaced.length, 0);
 
   // Polling: 250 ms for runs and the open log, one request at a time.
   const quoted = {
@@ -347,18 +400,13 @@ const data = {
     tasks: [{ ...run.tasks[0], check_output_tail: `said "no" and 'never'` }],
   };
   const live = { ...data, "/api/runs": { runs: [quoted] } };
-  const poll = environment(live);
+  const poll = environment(live, false, { accept: "tok", hash: "#launch=good-code" });
   await settle();
   assert.deepEqual(
     poll.timers.map((t) => t.ms),
-    [250, 2000, 15000],
+    [5000, 250, 2000, 15000],
   );
-  const page = fs.readFileSync(
-    path.join(__dirname, "../dashboard/ringside.html"),
-    "utf8",
-  );
-  assert.match(page, /setInterval\(pingViewer, 5000\)/);
-  const refresh = poll.timers[0].fn;
+  const refresh = poll.timers.find((t) => t.ms === 250).fn;
   const log = "/logs/release/redirect";
   const count = (url) => poll.calls.filter((c) => c === url).length;
   const hold = (url) => {
@@ -393,6 +441,10 @@ const data = {
     await settle();
     assert.equal(count(slow), before[0] + 2, `${slow} did not resume`);
   }
+  // Every poll carries the token.
+  const polled = poll.requests.filter((r) => r.url !== "/api/session");
+  assert.ok(polled.length > 10);
+  assert.ok(polled.every((r) => r.headers["X-Ringside-Token"] === "tok"));
   // An unchanged run is not redrawn, even with quotes in its check output.
   const redraws = poll.el("task-inspector").redraws;
   assert.ok(redraws > 0);
@@ -426,12 +478,14 @@ const data = {
   assert.match(legacy, /setInterval\(pollLocalState, 250\)/);
   const answers = [];
   const legacyPoll = vm.runInNewContext(
-    `let localStatePollInFlight = false, localStatePollFailed = false;
+    `let localStatePollInFlight = false, localStatePollFailed = false, signedOut = false;
     const IS_TAURI = true;
     ${legacy.match(/async function pollLocalState\(\) \{[\s\S]*?\n    \}\n/)[0]}
     pollLocalState`,
     {
-      fetch: () => new Promise((resolve) => answers.push(resolve)),
+      ringsideSession: {
+        fetch: () => new Promise((resolve) => answers.push(resolve)),
+      },
       update() {},
     },
   );
@@ -443,7 +497,7 @@ const data = {
   legacyPoll();
   assert.equal(answers.length, 2);
   console.log(
-    "PASS: retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states, 250 ms polling without pile-up",
+    "PASS: retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states, sign-in, signed out, native token re-read, 250 ms polling without pile-up",
   );
 })().catch((error) => {
   console.error(error);

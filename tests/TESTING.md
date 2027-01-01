@@ -12,6 +12,10 @@ Safe actions:
 - Run the unit suite; worker tests use temporary directories and local Python
   fixture workers.
 - Run `ask --dry-run` against temporary text or Markdown sources.
+- Set `RINGER_NO_HUD=1` for any run or test that should not start a detached
+  Ringside HUD. `tests/test_ask_command.py` sets it for its own runs and fails,
+  after stopping the process, if a `ringer.py hud` from this checkout is left
+  running.
 
 Unsafe actions:
 
@@ -20,7 +24,7 @@ Unsafe actions:
 
 Verification steps:
 
-1. Run `RINGER_NO_SELF_UPDATE=1 python3 -m unittest discover -s tests`.
+1. Run `RINGER_NO_HUD=1 RINGER_NO_SELF_UPDATE=1 python3 -m unittest discover -s tests`.
 2. Create a temporary Markdown source containing a distinctive answer passage.
 3. Run `RINGER_NO_SELF_UPDATE=1 python3 ./ringer.py ask "<question>" --source
    <temp-file> --dry-run`.
@@ -50,7 +54,7 @@ Safe actions: run the Python suite and dependency-free Node checks. The preview
 command below creates its own temporary state, model database, active-run registry
 and logs. It launches no workers and never reads or modifies real run history.
 
-1. Run `RINGER_NO_SELF_UPDATE=1 python3 -m unittest discover -s tests -v`.
+1. Run `RINGER_NO_HUD=1 RINGER_NO_SELF_UPDATE=1 python3 -m unittest discover -s tests -v`.
 2. Run `node tests/ringside_frontend_test.js` (Node is optional for the Python suite).
 3. Run `RINGER_NO_SELF_UPDATE=1 python3 tests/ringside_preview.py --port 8766`.
 4. Open the printed URL. Select the retrying task: its failed check must remain
@@ -73,7 +77,7 @@ that action. The selected-folder route is covered with a mocked OS opener.
 
 Native build: `PATH="$HOME/.cargo/bin:$PATH" cargo tauri build --bundles app`
 from `hud/`. The sync script must byte-copy `dashboard/ringside.html`,
-`ringside.css`, `ringside.js`, assets, and `hud/frontend/hud.js` into `hud/dist/`.
+`ringside.css`, `ringside.js`, `ringside-session.js`, assets, and `hud/frontend/hud.js` into `hud/dist/`.
 Compare the release binary to the bundle executable. The shared frontend's native
 transport/compact behavior has Node coverage; the native app was built, not
 interactively launched (the browser is Ringer's primary operator interface).

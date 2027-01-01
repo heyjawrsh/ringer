@@ -9,17 +9,21 @@ import contextlib
 import errno
 import fnmatch
 import hashlib
+import hmac
 import importlib
 import ipaddress
 import json
 import mimetypes
 import os
 import re
+import secrets
 import select
 import shlex
 import signal
 import shutil
 import socket
+import ssl
+import stat
 import subprocess
 import sys
 
@@ -37,6 +41,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -49,7 +54,7 @@ from html import escape as html_escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 TOOL_NAME = "ringer"
@@ -115,6 +120,18 @@ UNATTRIBUTED_MODEL_DISPLAY = "(unattributed legacy rows)"
 CSP_META_TAG = (
     '<meta http-equiv="Content-Security-Policy" '
     'content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; img-src data:">'
+)
+# Worker HTML gets a sandbox with no scripts, forms, popups, plugins or top navigation.
+# allow-same-origin keeps the page on the server's origin, so its links and its sibling
+# CSS, images, fonts and media are same-origin requests that pass hud_request_refusal;
+# an opaque origin made every one of them cross-site. With no script on the page,
+# nothing can use that origin to reach a data route. Run data under /api, /logs and
+# /artifacts needs the token header, which a page cannot add; /api/session needs a one-time
+# launch code; /k/ URLs are authorized by the artifact key in the URL, which the page's own
+# /k/ address already holds, and serve only artifacts.
+WORKER_ARTIFACT_CSP = (
+    "sandbox allow-same-origin; default-src 'none'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; font-src 'self'; media-src 'self'"
 )
 DASHBOARD_HTML_PATH = Path(__file__).resolve().parent / "dashboard" / "dashboard.html"
 RINGSIDE_HTML_PATH = Path(__file__).resolve().parent / "dashboard" / "ringside.html"
@@ -796,6 +813,9 @@ class EngineBinDiagnostic:
 @dataclass(frozen=True)
 class PostgresEvalConfig:
     env_file: Path
+    # False connects encrypted (sslmode=require) without verifying the server:
+    # the explicit opt-out for hosts whose certificate cannot be checked.
+    verify_server: bool = True
 
 
 @dataclass(frozen=True)
@@ -1768,7 +1788,14 @@ def load_eval_config(raw: Any, state_dir: Path) -> EvalConfig:
         if env_file_raw is None:
             raise ValueError("eval.postgres.env_file is required")
         env_file = Path(env_file_raw).expanduser().resolve()
-        postgres = PostgresEvalConfig(env_file=env_file)
+        verify_server = postgres_raw.get("verify_server", True)
+        if not isinstance(verify_server, bool):
+            # "false" is a string, and bool("false") is True: never guess a security opt-out.
+            raise ValueError(
+                "eval.postgres.verify_server must be true or false, "
+                f"got {type(verify_server).__name__} {verify_server!r}"
+            )
+        postgres = PostgresEvalConfig(env_file=env_file, verify_server=verify_server)
     if backend == "postgres" and postgres is None:
         raise ValueError("eval.backend='postgres' requires [eval.postgres].env_file")
     return EvalConfig(backend=backend, jsonl_path=jsonl_path, postgres=postgres)
@@ -3250,6 +3277,19 @@ class IntegrationResult:
             "duration_s": round(self.duration_s, 1),
             "log_path": str(self.log_path),
         }
+
+
+@dataclass(frozen=True)
+class AttemptModels:
+    """The model the harness reported for an attempt and the one the manifest
+    or config resolved for it."""
+
+    reported: str | None
+    resolved: str
+
+    @property
+    def mismatch(self) -> bool:
+        return bool(self.reported and self.resolved and self.reported != self.resolved)
 
 
 class ProcessTree:
@@ -5589,6 +5629,11 @@ def is_html_artifact(path: Path) -> bool:
     return path.suffix.lower() in {".html", ".htm"}
 
 
+def is_worker_log(path: Path) -> bool:
+    """Whether path names a task's worker log (taskdir or worktree logs dir)."""
+    return path.name == "worker.log" or path.name.endswith(".worker.log")
+
+
 def deliverable_title(path: Path) -> str:
     name = path.name.lower()
     if name == "worker.log":
@@ -5703,15 +5748,23 @@ class ArtifactRenderer:
         task_key: str,
         force: bool = False,
     ) -> None:
-        stat = source_path.stat()
-        cache_key = (source_path.resolve(), wrapper_path)
-        current = (stat.st_mtime_ns, stat.st_size)
+        worker_log = is_worker_log(source_path)
+        try:
+            info = source_path.lstat() if worker_log else source_path.stat()
+        except OSError:
+            if worker_log:
+                return
+            raise
+        cache_key = (source_path.absolute() if worker_log else source_path.resolve(), wrapper_path)
+        if worker_log and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+            force = True
+        current = (info.st_mtime_ns, info.st_size)
         if not force and wrapper_path.exists() and self._wrapper_cache.get(cache_key) == current:
             return
 
         html = render_file_wrapper_html(
             source_path=source_path,
-            source_stat=stat,
+            source_stat=info,
             run_name=run_name,
             task_key=task_key,
         )
@@ -5729,10 +5782,13 @@ def render_file_wrapper_html(
     size = int(source_stat.st_size)
     truncated = size > ARTIFACT_WRAPPER_TAIL_BYTES
     start = max(0, size - ARTIFACT_WRAPPER_TAIL_BYTES)
-    with source_path.open("rb") as fh:
-        if start:
-            fh.seek(start)
-        raw = fh.read()
+    if is_worker_log(source_path):
+        raw = read_worker_log_tail(source_path, ARTIFACT_WRAPPER_TAIL_BYTES)
+    else:
+        with source_path.open("rb") as fh:
+            if start:
+                fh.seek(start)
+            raw = fh.read()
     content = raw.decode("utf-8", errors="replace")
     source_mtime = datetime.fromtimestamp(source_stat.st_mtime).astimezone().strftime(
         "%Y-%m-%d %H:%M:%S %Z"
@@ -6608,6 +6664,10 @@ def read_ringside_html() -> str:
 """
 
 
+# Origins of the Ringside Tauri webview (macOS/Linux, then Windows), which reads the HUD cross-origin.
+HUD_NATIVE_ORIGINS = frozenset({"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"})
+
+
 def send_response_body(
     handler: BaseHTTPRequestHandler,
     status: HTTPStatus,
@@ -6620,7 +6680,7 @@ def send_response_body(
     handler.send_header("Content-Type", content_type)
     # The native webview reads only this local HUD. Never expose it to arbitrary sites.
     origin = handler.headers.get("Origin", "")
-    if origin in {"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"}:
+    if origin in HUD_NATIVE_ORIGINS:
         handler.send_header("Access-Control-Allow-Origin", origin)
         handler.send_header("Vary", "Origin")
     if no_store:
@@ -6788,21 +6848,115 @@ def read_active_runs_file() -> dict[str, Any]:
     return read_json_object(active_runs_path(), {})
 
 
-def resolve_artifact_http_path(artifact_root: Path, request_path: str) -> Path | None:
-    if request_path == "/artifacts/library.json":
-        relative = "library.json"
-    elif request_path.startswith("/artifacts/"):
-        relative = request_path[len("/artifacts/") :]
-    else:
-        return None
-    if not relative:
-        return None
-    decoded = urllib.parse.unquote(relative)
-    root = artifact_root.resolve()
-    candidate = (root / decoded).resolve()
-    if candidate == root or root not in candidate.parents:
-        return None
-    return candidate
+# Native Windows has no O_NOFOLLOW, O_DIRECTORY or dir_fd. There the artifact
+# and token reads check paths with lstat and compare identities instead.
+# os.lstat with dir_fd is fstatat, which os.supports_dir_fd lists under os.stat.
+NOFOLLOW_OPENS = (
+    hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and {os.open, os.stat} <= os.supports_dir_fd
+)
+
+
+def _same_file(listed, opened):
+    return (listed.st_dev, listed.st_ino) == (opened.st_dev, opened.st_ino)
+
+
+@contextlib.contextmanager
+def _artifact_open_resolved(artifact_root, relative_parts):
+    """Without no-follow opens, refuse any link or junction below the root by its resolved path."""
+    # On Windows a backslash or a drive inside one part would step out of the root.
+    if any(os.path.split(part) != ("", part) or os.path.splitdrive(part)[0] for part in relative_parts):
+        raise FileNotFoundError
+    root = os.path.realpath(artifact_root)
+    path = os.path.join(root, *relative_parts)
+    # lstat refuses a linked leaf, and anything but a regular file, before an open could block.
+    listed = os.lstat(path)
+    if not stat.S_ISREG(listed.st_mode):
+        raise FileNotFoundError
+    # realpath resolves symlinks and Windows junctions at every level, so equality refuses
+    # them all. It also refuses device names, and the trailing dots and spaces Windows drops.
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(path):
+        raise FileNotFoundError
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        # A file swapped in after the checks has another identity. These path checks
+        # are not atomic the way the dir_fd chain is: a writer below the root who swaps
+        # a directory for a link and back between them could still win a race.
+        if not _same_file(listed, os.fstat(fd)):
+            raise FileNotFoundError
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _artifact_open_checked(artifact_root, relative_parts):
+    """Hold a checked regular leaf, and its no-follow directory chain where os.open has one, until the caller finishes."""
+    if not relative_parts or any(
+        not isinstance(part, str) or part in ("", ".", "..") or "/" in part or "\0" in part
+        for part in relative_parts
+    ):
+        raise FileNotFoundError
+    if not NOFOLLOW_OPENS:
+        with _artifact_open_resolved(artifact_root, relative_parts) as fd:
+            yield fd
+        return
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with contextlib.ExitStack() as stack:
+        # The root itself is trusted and may have symlinked ancestors. Below it,
+        # every lookup is relative to an open, checked directory, never a path.
+        parent_fd = os.open(artifact_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        stack.callback(os.close, parent_fd)
+        for index, part in enumerate(relative_parts):
+            final = index == len(relative_parts) - 1
+            before = os.lstat(part, dir_fd=parent_fd)
+            expected_type = stat.S_ISREG if final else stat.S_ISDIR
+            if not expected_type(before.st_mode):
+                raise FileNotFoundError
+            fd = os.open(part, flags if final else flags | os.O_DIRECTORY, dir_fd=parent_fd)
+            stack.callback(os.close, fd)
+            opened = os.fstat(fd)
+            if not expected_type(opened.st_mode) or (
+                before.st_dev, before.st_ino
+            ) != (opened.st_dev, opened.st_ino):
+                raise FileNotFoundError
+            parent_fd = fd
+        yield fd
+
+
+def artifact_is_ringer_generated(artifact_root, relative_parts):
+    """Recognize only the fixed generated layouts, with no links below the root."""
+    def name(value):
+        return value not in (".", "..") and re.fullmatch(r"[A-Za-z0-9._-]+", value) is not None
+
+    def html_name(value):
+        return value.endswith(".html") and name(value[:-5])
+
+    parts = relative_parts
+    if not parts or any(not isinstance(part, str) for part in parts):
+        return False
+    generated = False
+    if len(parts) == 1:
+        generated = parts[0] == "library.json" or html_name(parts[0])
+    elif len(parts) == 2 and parts[0] == "live":
+        generated = html_name(parts[1])
+    elif len(parts) == 3 and name(parts[1]):
+        if parts[0] == "versions":
+            generated = html_name(parts[2])
+        elif parts[0] == "view" and parts[2].endswith(".html"):
+            stem = parts[2][:-5]
+            generated = any(
+                stem[index:index + 2] == "--" and name(stem[:index]) and name(stem[index + 2:])
+                for index in range(len(stem) - 1)
+            )
+    if not generated:
+        return False
+    try:
+        with _artifact_open_checked(artifact_root, parts):
+            return True
+    except (OSError, ValueError):
+        return False
 
 
 def task_log_path_from_state(state_path: Path, task_key: str) -> Path | None:
@@ -6963,28 +7117,310 @@ def hud_task_log_path(state_dir: Path, run_id: str, task_key: str) -> Path | Non
 
 
 def serve_artifact_path(handler: BaseHTTPRequestHandler, artifact_root: Path, path: str) -> bool:
-    artifact_path = resolve_artifact_http_path(artifact_root, path)
-    if artifact_path is None:
+    if not path.startswith("/artifacts/"):
         return False
+    relative_parts = urllib.parse.unquote(path[len("/artifacts/") :]).split("/")
+    generated = False
     try:
-        if not artifact_path.is_file():
-            raise FileNotFoundError
-        body = artifact_path.read_bytes()
-    except (FileNotFoundError, OSError):
-        handler.send_error(HTTPStatus.NOT_FOUND)
-        return True
-    send_response_body(
-        handler,
-        HTTPStatus.OK,
-        body,
-        content_type=artifact_content_type(artifact_path),
-        no_store=True,
-    )
+        with contextlib.ExitStack() as stack:
+            try:
+                fd = stack.enter_context(_artifact_open_checked(artifact_root, relative_parts))
+            except (OSError, ValueError):
+                fd = None
+            # Hold the checked file AND directory chain before classification.
+            # Even a replacement immediately after the helper returns cannot
+            # change the bytes we serve. Never reopen the classified path.
+            generated = artifact_is_ringer_generated(artifact_root, relative_parts)
+            if fd is None:
+                raise FileNotFoundError
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                body = stream.read()
+        status = HTTPStatus.OK
+        content_type = artifact_content_type(Path(relative_parts[-1]))
+    except (OSError, ValueError):
+        status = HTTPStatus.NOT_FOUND
+        body = b"Not Found\n"
+        content_type = "text/plain; charset=utf-8"
+        generated = False
+    handler.send_response(status)
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    # A /k/ URL carries the artifact key. This header only sets the default referrer policy:
+    # a worker page can override it with its own <meta name="referrer">, so a click on an
+    # external link in that page can still send the /k/<key> URL. Never rely on the key
+    # staying out of a Referer.
+    handler.send_header("Referrer-Policy", "no-referrer")
+    if not generated:
+        handler.send_header("Content-Security-Policy", WORKER_ARTIFACT_CSP)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
     return True
+
+
+# Any port: a forwarded port (ssh -L 9000:localhost:8700) reaches the server with the browser's
+# port in Host. DNS rebinding is refused by the name, so the port carries no protection.
+LOOPBACK_HOST = re.compile(r"(127\.0\.0\.1|localhost)(:[1-9][0-9]{0,4})?", re.IGNORECASE)
+
+
+def hud_request_refusal(handler):
+    """Validate the original target and browser headers before method dispatch."""
+    # BaseHTTPRequestHandler collapses leading // in self.path. Inspect the
+    # request line so network-path targets cannot become trusted local routes.
+    target = handler.requestline.split()[1]
+    if not target.startswith("/") or target.startswith("//"):
+        return HTTPStatus.BAD_REQUEST
+    handler.hud_target = urllib.parse.urlparse(target)
+    hosts = handler.headers.get_all("Host", [])
+    origins = handler.headers.get_all("Origin", [])
+    sites = handler.headers.get_all("Sec-Fetch-Site", [])
+    if len(hosts) != 1 or len(origins) > 1 or len(sites) > 1:
+        return HTTPStatus.FORBIDDEN
+    if not LOOPBACK_HOST.fullmatch(hosts[0]):
+        return HTTPStatus.FORBIDDEN
+    # A browser sends Origin in lowercase, so a same-origin request matches the lowercased Host.
+    host = hosts[0].lower()
+    path = handler.hud_target.path
+    data_route = path != "/" if handler.hud_all_paths else path.startswith(("/api", "/logs", "/artifacts", "/k/"))
+    # The native webview is a cross-site caller by design, so its Origin skips these browser
+    # checks. A page cannot forge Origin, but a local server on port 80 or 443 can serve a page
+    # at http(s)://tauri.localhost, which then sends it. That page still needs the token header
+    # (the artifact key under /k/) for data and a launch code for /api/session.
+    if data_route and not (origins and origins[0] in HUD_NATIVE_ORIGINS):
+        if origins and origins[0] != f"http://{host}":
+            return HTTPStatus.FORBIDDEN
+        if sites and sites[0] not in ("same-origin", "none"):
+            return HTTPStatus.FORBIDDEN
+    return None
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+
+
+def stop_serving(httpd: ThreadingHTTPServer | None, thread: threading.Thread | None) -> None:
+    """Stop a local server and release its port, also after a start interrupted before it served."""
+    serving = thread if thread is not None and thread.is_alive() else None
+    if httpd is not None:
+        if serving is not None:
+            # shutdown() waits for serve_forever to return: with no serve thread it waits forever.
+            httpd.shutdown()
+        httpd.server_close()
+    if serving is not None:
+        serving.join(timeout=2)
+
+
+RINGSIDE_TOKEN_HEADER = "X-Ringside-Token"
+HUD_TOKEN_FILENAME = "hud-token"
+LAUNCH_CODE_SECONDS = 120
+SESSION_BODY_LIMIT = 4096
+RINGSIDE_SIGNED_OUT = "Ringside token required: run `ringer.py hud` to open a signed-in tab.\n"
+# Apps built before token auth cannot send the header; their Models tab shows payload.error.
+RINGSIDE_OLD_APP_MESSAGE = (
+    "This Ringside app is older than the running HUD. Update or rebuild the app, then restart it."
+)
+
+
+class LocalServerAccess:
+    """The per-start secret that every data route of a local Ringside server checks.
+
+    The token travels in a header, never a cookie: cookies are not isolated by
+    port (RFC 6265 section 8.5), so any other server on this machine's loopback
+    would receive one. A browser tab gets the token by trading a one-time launch
+    code; previews load images and links through a key derived from the token,
+    because an iframe or a link cannot add a header.
+    """
+
+    def __init__(self) -> None:
+        self.token = secrets.token_urlsafe(32)
+        self.artifact_key = hmac.new(
+            self.token.encode("utf-8"), b"ringside-artifacts", hashlib.sha256
+        ).hexdigest()
+        self._launch_codes: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _same(value: Any, expected: str) -> bool:
+        return isinstance(value, str) and hmac.compare_digest(value.encode("utf-8"), expected.encode("utf-8"))
+
+    def token_matches(self, value: Any) -> bool:
+        return self._same(value, self.token)
+
+    def artifact_key_matches(self, value: Any) -> bool:
+        return self._same(value, self.artifact_key)
+
+    def mint_launch_code(self) -> str:
+        code = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        with self._lock:
+            self._launch_codes = {c: end for c, end in self._launch_codes.items() if end > now}
+            self._launch_codes[code] = now + LAUNCH_CODE_SECONDS
+        return code
+
+    def redeem_launch_code(self, code: Any) -> bool:
+        """Each code works once, within LAUNCH_CODE_SECONDS of being minted."""
+        if not isinstance(code, str):
+            return False
+        with self._lock:
+            end = self._launch_codes.pop(code, None)
+        return end is not None and end > time.monotonic()
+
+
+def write_private_file(path: Path, text: str) -> None:
+    """Replace path with a file only this account can read, written without following links."""
+    temp = path.with_name(f".{path.name}.tmp")
+    with contextlib.suppress(FileNotFoundError):
+        temp.unlink()
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(text)
+    os.replace(temp, path)
+
+
+def hud_token_path(port: int) -> Path:
+    """Where the HUD bound to port keeps its token: beside active-runs.json, which every config shares.
+
+    Keyed to the port, not the state dir. A client reads the file for the exact port it is
+    about to call, so it finds the running HUD's token whatever config started that HUD, and
+    sends no token to a port with no file. A HUD that exits without its cleanup (SIGKILL,
+    SIGHUP) leaves its file, so a server that later binds that port can be sent that dead
+    token; no later HUD accepts it, since each start makes a new one.
+    """
+    return ringer_home() / f"{HUD_TOKEN_FILENAME}-{port}"
+
+
+def read_hud_token(port: int) -> str | None:
+    """The token of the HUD on port, read only from a regular file this account owns, never through a link.
+
+    The file is written 0600, but its mode is not checked here: a WSL /mnt/c
+    drive reports every file as 0777, and refusing a file other accounts can
+    already read would only break sign-in, not protect the token.
+    """
+    path = hud_token_path(port)
+    listed = None
+    try:
+        if NOFOLLOW_OPENS:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        else:
+            listed = os.lstat(path)
+            if not stat.S_ISREG(listed.st_mode):
+                return None
+            fd = os.open(path, os.O_RDONLY)
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            if listed is not None and not _same_file(listed, info):
+                return None
+            # Windows has no uid to check. The file lives in the ringer home: ~/.ringer in
+            # the user's profile, unless $RINGER_HOME moves it somewhere other accounts can write.
+            if hasattr(os, "getuid") and info.st_uid != os.getuid():
+                return None
+            token = stream.read(256).strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return token or None
+
+
+class LocalServerHandler(BaseHTTPRequestHandler):
+    """Request checks and routes shared by the persistent HUD and a run's Dashboard."""
+
+    hud_all_paths = False
+    access: LocalServerAccess
+    artifact_root: Path
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        refusal = hud_request_refusal(self)
+        if refusal is None:
+            return True
+        self.close_connection = True
+        body = b"forbidden" if refusal == HTTPStatus.FORBIDDEN else b"bad request"
+        self.send_response(refusal)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        return False
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        """Preflight for the native app, which sends the token header cross-origin."""
+        origin = self.headers.get("Origin")
+        if origin not in HUD_NATIVE_ORIGINS:
+            self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+            return
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST")
+        self.send_header("Access-Control-Allow-Headers", RINGSIDE_TOKEN_HEADER)
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Vary", "Origin")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def has_token(self) -> bool:
+        return self.access.token_matches(self.headers.get(RINGSIDE_TOKEN_HEADER))
+
+    def refuse_without_token(self) -> None:
+        # Through send_response_body, so the native webview gets CORS headers and can read the 401.
+        send_response_body(
+            self,
+            HTTPStatus.UNAUTHORIZED,
+            RINGSIDE_SIGNED_OUT.encode("utf-8"),
+            content_type="text/plain; charset=utf-8",
+            no_store=True,
+        )
+
+    def serve_keyed_artifact(self, path: str) -> None:
+        """Serve /k/<artifact key>/artifacts/..., the form previews and links can load."""
+        key, _, rest = path[len("/k/") :].partition("/")
+        if not self.access.artifact_key_matches(key):
+            self.refuse_without_token()
+            return
+        if not serve_artifact_path(self, self.artifact_root, "/" + rest):
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+    def start_session(self) -> None:
+        """Trade a one-time launch code for the token and the artifact key."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if not 0 < length <= SESSION_BODY_LIMIT:
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            code = json.loads(self.rfile.read(length)).get("code")
+        except (ValueError, AttributeError):
+            code = None
+        if not self.access.redeem_launch_code(code):
+            send_response_body(
+                self,
+                HTTPStatus.FORBIDDEN,
+                b"launch link expired or already used: run `ringer.py hud` for a new one\n",
+                content_type="text/plain; charset=utf-8",
+                no_store=True,
+            )
+            return
+        send_json_response(self, {"token": self.access.token, "artifact_key": self.access.artifact_key})
+
+    def serve_static(self, path: Path, content_type: str) -> None:
+        try:
+            body = path.read_bytes()
+        except OSError:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        send_response_body(self, HTTPStatus.OK, body, content_type=content_type, no_store=True)
+
+    def log_message(self, _format: str, *_args: Any) -> None:
+        return
+
+
+RINGSIDE_SESSION_JS_PATH = RINGSIDE_HTML_PATH.with_name("ringside-session.js")
+JAVASCRIPT_CONTENT_TYPE = "text/javascript; charset=utf-8"
 
 
 class PersistentHudServer:
@@ -6998,6 +7434,7 @@ class PersistentHudServer:
         self.state_dir = state_dir
         self.preferred_port = preferred_port
         self.open_viewer = open_viewer
+        self.access = LocalServerAccess()
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
         self.port: int | None = None
@@ -7023,15 +7460,73 @@ class PersistentHudServer:
             "code_root": self.code_root,
         }
 
+    def models_payload(self) -> dict[str, Any]:
+        try:
+            return build_models_api_payload(
+                log_path=self.model_log_path or (self.state_dir / "runs.jsonl"),
+                default_log_path=self.default_model_log_path,
+                db_path=self.model_db_path,
+                notes_path=self.model_notes_path,
+            )
+        except Exception as exc:
+            return self.models_error_payload(str(exc) or exc.__class__.__name__)
+
+    @staticmethod
+    def models_error_payload(message: str) -> dict[str, Any]:
+        return {
+            "generated_at": utc_now_iso(),
+            "columns": list(MODEL_SCOREBOARD_COLUMNS),
+            "groups": [],
+            "rollup": [],
+            "error": message,
+        }
+
     def start(self) -> int:
         state_dir = self.state_dir
-        artifact_root = artifacts_dir(state_dir)
         preferred_port = self.preferred_port
         server_ref = self
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(LocalServerHandler):
+            access = self.access
+            artifact_root = artifacts_dir(state_dir)
+
             def do_GET(self) -> None:  # noqa: N802
-                path = urllib.parse.urlparse(self.path).path
+                path = self.hud_target.path
+                if path == "/":
+                    body = read_ringside_html().encode("utf-8")
+                    send_response_body(
+                        self,
+                        HTTPStatus.OK,
+                        body,
+                        content_type="text/html; charset=utf-8",
+                    )
+                    return
+                frontend_assets = {
+                    "/ringside.css": (RINGSIDE_HTML_PATH.with_name("ringside.css"), "text/css; charset=utf-8"),
+                    "/ringside.js": (RINGSIDE_HTML_PATH.with_name("ringside.js"), JAVASCRIPT_CONTENT_TYPE),
+                    "/ringside-session.js": (RINGSIDE_SESSION_JS_PATH, JAVASCRIPT_CONTENT_TYPE),
+                    "/hud.js": (Path(__file__).resolve().parent / "hud" / "frontend" / "hud.js", JAVASCRIPT_CONTENT_TYPE),
+                    "/assets/ringside-mark.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-mark.svg", "image/svg+xml"),
+                    "/assets/ringside-live.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-live.svg", "image/svg+xml"),
+                    "/assets/ringside-attention.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-attention.svg", "image/svg+xml"),
+                }
+                if path in frontend_assets:
+                    self.serve_static(*frontend_assets[path])
+                    return
+                if path == "/healthz":
+                    # Open, so the CLI can tell a Ringside HUD from another server; it carries no data.
+                    send_json_response(self, {"service": "ringside"})
+                    return
+                if path.startswith("/k/"):
+                    self.serve_keyed_artifact(path)
+                    return
+                if not self.has_token():
+                    native = self.headers.get("Origin") in HUD_NATIVE_ORIGINS
+                    if path == "/api/models" and native and self.headers.get(RINGSIDE_TOKEN_HEADER) is None:
+                        send_json_response(self, server_ref.models_error_payload(RINGSIDE_OLD_APP_MESSAGE))
+                        return
+                    self.refuse_without_token()
+                    return
                 if path == "/api/pilot/decision":
                     self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
                     return
@@ -7046,32 +7541,6 @@ class PersistentHudServer:
                     send_json_response(self, {
                         "seconds_since_viewer": None if last_ping is None else time.monotonic() - last_ping,
                     })
-                    return
-                if path == "/":
-                    body = read_ringside_html().encode("utf-8")
-                    send_response_body(
-                        self,
-                        HTTPStatus.OK,
-                        body,
-                        content_type="text/html; charset=utf-8",
-                    )
-                    return
-                frontend_assets = {
-                    "/ringside.css": (RINGSIDE_HTML_PATH.with_name("ringside.css"), "text/css; charset=utf-8"),
-                    "/ringside.js": (RINGSIDE_HTML_PATH.with_name("ringside.js"), "text/javascript; charset=utf-8"),
-                    "/hud.js": (Path(__file__).resolve().parent / "hud" / "frontend" / "hud.js", "text/javascript; charset=utf-8"),
-                    "/assets/ringside-mark.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-mark.svg", "image/svg+xml"),
-                    "/assets/ringside-live.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-live.svg", "image/svg+xml"),
-                    "/assets/ringside-attention.svg": (RINGSIDE_HTML_PATH.parent / "assets" / "ringside-attention.svg", "image/svg+xml"),
-                }
-                if path in frontend_assets:
-                    asset_path, content_type = frontend_assets[path]
-                    try:
-                        body = asset_path.read_bytes()
-                    except OSError:
-                        self.send_error(HTTPStatus.NOT_FOUND)
-                        return
-                    send_response_body(self, HTTPStatus.OK, body, content_type=content_type, no_store=True)
                     return
                 if path == "/api/runs":
                     active_runs = read_active_runs()
@@ -7091,54 +7560,10 @@ class PersistentHudServer:
                     )
                     return
                 if path == "/api/models":
-                    try:
-                        payload = build_models_api_payload(
-                            log_path=server_ref.model_log_path or (state_dir / "runs.jsonl"),
-                            default_log_path=server_ref.default_model_log_path,
-                            db_path=server_ref.model_db_path,
-                            notes_path=server_ref.model_notes_path,
-                        )
-                    except Exception as exc:
-                        payload = {
-                            "generated_at": utc_now_iso(),
-                            "columns": list(MODEL_SCOREBOARD_COLUMNS),
-                            "groups": [],
-                            "rollup": [],
-                            "error": str(exc) or exc.__class__.__name__,
-                        }
-                    send_json_response(self, payload)
+                    send_json_response(self, server_ref.models_payload())
                     return
                 if path == "/api/open-folder":
-                    # `path` has already had its query stripped, so parsing a
-                    # query out of it found nothing and every request arrived
-                    # with an empty run -- opening the shared deliverables root
-                    # instead of the run that was asked for. Read self.path,
-                    # which still carries it. The route is matched exactly
-                    # rather than by prefix so a longer path cannot land here.
-                    query = urllib.parse.urlparse(self.path).query
-                    params = urllib.parse.parse_qs(query)
-                    # `artifact` is accepted and ignored: the folder is located
-                    # by run alone. Parsing it into a variable nobody read made
-                    # that look like a feature rather than a choice.
-                    run_id = (params.get("run") or [""])[0]
-                    artifact_root_dir = (state_dir / "artifacts").resolve()
-                    target = artifact_root_dir / "deliverables"
-                    if run_id:
-                        target = target / sanitize_artifact_name(run_id)
-                    if not target.exists():
-                        target = artifact_root_dir
-                    try:
-                        resolved = target.resolve()
-                        if resolved != artifact_root_dir and artifact_root_dir not in resolved.parents:
-                            self.send_error(HTTPStatus.NOT_FOUND)
-                            return
-                        if sys.platform == "darwin":
-                            subprocess.Popen(["open", str(resolved)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                            send_response_body(self, HTTPStatus.NO_CONTENT, b"", content_type="text/plain; charset=utf-8", no_store=True)
-                        else:
-                            self.send_error(HTTPStatus.NOT_IMPLEMENTED)
-                    except Exception:
-                        self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR)
+                    self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
                     return
                 if path == "/api/library":
                     # A run that died without cleanup must not sit "live"
@@ -7151,7 +7576,7 @@ class PersistentHudServer:
                     )
                     return
                 if path.startswith("/artifacts/"):
-                    if not serve_artifact_path(self, artifact_root, path):
+                    if not serve_artifact_path(self, self.artifact_root, path):
                         self.send_error(HTTPStatus.NOT_FOUND)
                     return
                 if path.startswith("/logs/"):
@@ -7178,26 +7603,77 @@ class PersistentHudServer:
                 self.send_error(HTTPStatus.NOT_FOUND)
 
             def do_POST(self) -> None:  # noqa: N802
-                path = urllib.parse.urlparse(self.path).path
-                if path == "/api/server/stop":
-                    if self.headers.get("X-Ringside-Instance") != server_ref.instance_token:
-                        send_json_response(
-                            self,
-                            {"error": "Ringside instance identity did not match"},
-                            status=HTTPStatus.CONFLICT,
-                        )
-                        return
-                    send_json_response(self, {"ok": True})
-                    threading.Thread(
-                        target=server_ref.stop,
-                        name="ringer-hud-shutdown",
-                        daemon=True,
-                    ).start()
+                path = self.hud_target.path
+                if path not in (
+                    "/api/session",
+                    "/api/launch",
+                    "/api/open-folder",
+                    "/api/pilot/decision",
+                    "/api/server/stop",
+                ):
+                    self.send_error(HTTPStatus.NOT_IMPLEMENTED)
                     return
-                if path != "/api/pilot/decision":
+                if path == "/api/session":
+                    self.start_session()
+                    return
+                if not self.has_token():
+                    self.refuse_without_token()
+                    return
+                if path == "/api/launch":
+                    send_json_response(self, {"code": self.access.mint_launch_code()})
+                    return
+                if path == "/api/server/stop":
+                    self.stop_server()
+                    return
+                if path == "/api/pilot/decision":
+                    self.record_decision()
+                    return
+                if self.headers.get("Origin") is None:
+                    send_response_body(self, HTTPStatus.FORBIDDEN, b"forbidden", content_type="text/plain; charset=utf-8")
+                    return
+                self.open_deliverables_folder()
+
+            def open_deliverables_folder(self) -> None:
+                """Open one run's folder directly under artifacts/deliverables, never a link or the root."""
+                params = urllib.parse.parse_qs(self.hud_target.query)
+                run_id = (params.get("run") or [""])[0]
+                deliverables = state_dir / "artifacts" / "deliverables"
+                name = sanitize_artifact_name(run_id) if run_id else ""
+                try:
+                    found = bool(name) and stat.S_ISDIR(os.lstat(deliverables / name).st_mode)
+                except OSError:
+                    found = False
+                if not found:
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
+                if sys.platform != "darwin":
+                    self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+                    return
+                try:
+                    target = deliverables.resolve() / name
+                    subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception:
+                    self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                send_response_body(self, HTTPStatus.NO_CONTENT, b"", content_type="text/plain; charset=utf-8", no_store=True)
 
+            def stop_server(self) -> None:
+                """Stop this exact instance; the token alone does not name one."""
+                if self.headers.get("X-Ringside-Instance") != server_ref.instance_token:
+                    send_json_response(
+                        self,
+                        {"error": "Ringside instance identity did not match"},
+                        status=HTTPStatus.CONFLICT,
+                    )
+                    return
+                send_json_response(self, {"ok": True})
+                threading.Thread(
+                    target=server_ref.stop,
+                    name="ringer-hud-shutdown",
+                    daemon=True,
+                ).start()
+
+            def record_decision(self) -> None:
                 authority = loopback_http_authority(self.headers.get("Host"))
                 origin = self.headers.get("Origin")
                 if authority is None or (
@@ -7281,9 +7757,6 @@ class PersistentHudServer:
                     {"ok": True, "decision": decision},
                 )
 
-            def log_message(self, _format: str, *_args: Any) -> None:
-                return
-
         try:
             self.httpd = ReusableThreadingHTTPServer(("127.0.0.1", preferred_port), Handler)
         except OSError as exc:
@@ -7292,6 +7765,18 @@ class PersistentHudServer:
                 "that port is already in use. Use --port to choose another port."
             ) from exc
         self.port = int(self.httpd.server_address[1])
+        # Written only after the bind: only the HUD holding this port may name its token.
+        token_path = hud_token_path(self.port)
+        try:
+            token_path.parent.mkdir(parents=True, exist_ok=True)
+            write_private_file(token_path, self.access.token)
+        except OSError as exc:
+            print(
+                f"Ringside could not write {token_path} ({exc}); "
+                "`ringer.py hud` cannot open signed-in tabs until it can.",
+                file=sys.stderr,
+                flush=True,
+            )
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="ringer-hud", daemon=True)
         self.thread.start()
         try:
@@ -7301,9 +7786,8 @@ class PersistentHudServer:
             raise
         url = f"http://127.0.0.1:{self.port}"
         if self.open_viewer:
-            with contextlib.suppress(Exception):
-                webbrowser.open(url)
-        print(f"Ringside: {url}", flush=True)
+            open_launch_page(self.port, launch_link(url, self.access.mint_launch_code()))
+        print(f"Ringside: {terminal_link(url, self.access.mint_launch_code)}", flush=True)
         return self.port
 
     def start_background(self) -> int:
@@ -7314,11 +7798,14 @@ class PersistentHudServer:
 
     def stop(self) -> None:
         try:
-            if self.httpd is not None:
-                self.httpd.shutdown()
-                self.httpd.server_close()
-            if self.thread is not None:
-                self.thread.join(timeout=2)
+            stop_serving(self.httpd, self.thread)
+            if self.port is None:
+                return
+            # Another HUD may have bound this port since; its file is not ours to remove.
+            if read_hud_token(self.port) == self.access.token:
+                with contextlib.suppress(OSError):
+                    hud_token_path(self.port).unlink()
+            remove_launch_pages(self.port)
             remove_hud_instance_record(self.state_dir, self.port, self.instance_token)
         finally:
             self.shutdown_complete.set()
@@ -7332,23 +7819,30 @@ class Dashboard:
         hud_app_path: Path | None = None,
         force_browser: bool = False,
         open_viewer: bool = True,
+        config_path: Path | None = None,
     ) -> None:
         self.state_path = state_path
+        self.config_path = config_path
         self.preferred_port = preferred_port
         self.hud_app_path = hud_app_path
         self.force_browser = force_browser
         self.open_viewer = open_viewer
+        # In memory only: the browser tab this process opens is the one reader.
+        self.access = LocalServerAccess()
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
         self.port: int | None = None
 
     def start(self) -> int:
         state_path = self.state_path
-        artifact_root = state_path.parent.parent / "artifacts"
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(LocalServerHandler):
+            hud_all_paths = True
+            access = self.access
+            artifact_root = state_path.parent.parent / "artifacts"
+
             def do_GET(self) -> None:  # noqa: N802
-                path = urllib.parse.urlparse(self.path).path
+                path = self.hud_target.path
                 if path == "/":
                     body = read_dashboard_html().encode("utf-8")
                     send_response_body(
@@ -7357,6 +7851,15 @@ class Dashboard:
                         body,
                         content_type="text/html; charset=utf-8",
                     )
+                    return
+                if path == "/ringside-session.js":
+                    self.serve_static(RINGSIDE_SESSION_JS_PATH, JAVASCRIPT_CONTENT_TYPE)
+                    return
+                if path.startswith("/k/"):
+                    self.serve_keyed_artifact(path)
+                    return
+                if not self.has_token():
+                    self.refuse_without_token()
                     return
                 if path == "/state.json":
                     try:
@@ -7386,12 +7889,15 @@ class Dashboard:
                         no_store=True,
                     )
                     return
-                if serve_artifact_path(self, artifact_root, path):
+                if serve_artifact_path(self, self.artifact_root, path):
                     return
                 self.send_error(HTTPStatus.NOT_FOUND)
 
-            def log_message(self, _format: str, *_args: Any) -> None:
-                return
+            def do_POST(self) -> None:  # noqa: N802
+                if self.hud_target.path != "/api/session":
+                    self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+                    return
+                self.start_session()
 
         last_error: OSError | None = None
         for port in range(self.preferred_port, self.preferred_port + 50):
@@ -7411,20 +7917,93 @@ class Dashboard:
         # run path) is what the human watches. Only --browser opens this
         # per-run page directly; the parked Tauri app is never auto-launched.
         if self.open_viewer and self.force_browser:
-            open_in_browser(url)
+            open_launch_page(self.port, launch_link(url, self.access.mint_launch_code()))
         # The persistent hud (:8700) is the one watch surface; this per-run
         # server is an internal state/log feed. Only advertise it when the
         # user explicitly chose the per-run page with --browser.
         if self.force_browser:
-            print(f"Dashboard: {url}", flush=True)
+            print(f"Dashboard: {terminal_link(url, self.access.mint_launch_code)}", flush=True)
+            # A closed tab cannot sign in again: the token lives only in this process.
+            # Ringside on the same state dir shows this run and can always sign in.
+            config_flag = f" --config {shlex.quote(str(self.config_path))}" if self.config_path is not None else ""
+            print(f"Closed the Dashboard tab? Open this run in Ringside: ./ringer.py{config_flag} hud", flush=True)
         return self.port
 
     def stop(self) -> None:
-        if self.httpd is not None:
-            self.httpd.shutdown()
-            self.httpd.server_close()
-        if self.thread is not None:
-            self.thread.join(timeout=2)
+        stop_serving(self.httpd, self.thread)
+        if self.port is not None:
+            remove_launch_pages(self.port)
+
+
+# libpq reports a failed connection only as text (no SQLSTATE), so its words are
+# the one signal that the server could not be verified: a bad chain or an expired
+# certificate ("SSL error: certificate verify failed"), a certificate with no host
+# name ("could not get server's host name from server certificate"), and a root
+# file that is missing or holds no certificate ("root certificate file ... does
+# not exist", "could not read root certificate file"). "SSL error" alone is not a
+# marker: libpq also puts it before failures that say nothing about the server's
+# certificate, such as a client certificate the server rejected after it was
+# verified ("tlsv1 alert unknown ca"), a handshake the far end dropped ("unexpected
+# eof while reading") and a service that is not Postgres ("wrong version number").
+# Those, and errors a server sends after it was verified ("no pg_hba.conf entry for
+# host ..., SSL encryption", "connection requires a valid client certificate"),
+# keep the JSONL fallback.
+EVAL_SERVER_UNVERIFIED_MARKERS = ("certificate verify failed", "server certificate", "root certificate", "name contains embedded null")
+# A certificate for another host ("server certificate for ... does not match host
+# name") is checked before those markers: a root file or the opt-out is the wrong
+# fix there, so it stops with its own message.
+EVAL_SERVER_HOST_MISMATCH_MARKER = "does not match host name"
+# A server that offers no TLS cannot be verified either, but the root-file fix and
+# the opt-out do not apply to it, so it stops with its own message.
+EVAL_SERVER_WITHOUT_TLS_MARKER = "server does not support SSL"
+
+
+class EvalServerUnverified(Exception):
+    """The eval database server could not be verified, so the run stops before any worker."""
+
+    def __init__(self, *, reason: str, root_cert: str, env_file: Path) -> None:
+        checked_against = "the system store" if root_cert == "system" else root_cert
+        super().__init__(
+            "the eval database server could not be verified, so no worker was started.\n"
+            f"  Reason: {reason}\n"
+            f"  Checked against: {checked_against}\n"
+            f"  Fix: set the root certificate file your Postgres host provides in {env_file}:\n"
+            "    SUPABASE_DB_SSLROOTCERT=/path/to/root.crt\n"
+            "  Or connect encrypted but unverified (anyone on the network path can then "
+            "impersonate the server) with this line under [eval.postgres] in your ringer config:\n"
+            "    verify_server = false"
+        )
+
+
+class EvalServerHostMismatch(Exception):
+    """The eval database server's certificate names another host, so the run stops before any worker."""
+
+    def __init__(self, *, reason: str, env_file: Path) -> None:
+        # libpq names the certificate's first host name, e.g.
+        # 'server certificate for "db.example.com" (and 1 other name) does not match host name "10.0.0.5"'.
+        named = re.search(r'server certificate for "([^"]+)"', reason)
+        covered = f' (it names "{named.group(1)}")' if named else ""
+        super().__init__(
+            "the eval database server's certificate does not match the host you configured, "
+            "so no worker was started.\n"
+            f"  Reason: {reason}\n"
+            f"  Fix: if that is your database server, set SUPABASE_DB_HOST in {env_file} to a host "
+            f"name the server's certificate covers{covered}."
+        )
+
+
+class EvalServerWithoutTls(Exception):
+    """The eval database server offers no TLS, so the run stops before any worker."""
+
+    def __init__(self, *, reason: str) -> None:
+        super().__init__(
+            "the eval database server does not offer TLS, so it cannot be verified and ringer "
+            "will not send it the password in cleartext; no worker was started.\n"
+            f"  Reason: {reason}\n"
+            "  Fix: enable TLS on the Postgres server (ssl = on), or stop logging to Postgres "
+            "with this line under [eval] in your ringer config:\n"
+            '    backend = "jsonl"'
+        )
 
 
 class EvalLogger:
@@ -7468,7 +8047,9 @@ class EvalLogger:
                 )
                 return
             except Exception as exc:
-                self._fallback_reason = f"Supabase insert failed: {exc}"
+                # Finished work is kept in the JSONL file rather than lost; the
+                # connection is never reopened, so this warns once per run.
+                self._fall_back(f"Supabase insert failed: {exc}")
                 self._close_conn()
         self._write_jsonl(row)
 
@@ -7479,12 +8060,13 @@ class EvalLogger:
         try:
             import psycopg  # type: ignore[import-not-found]
         except Exception as exc:
-            self._fallback_reason = f"psycopg import failed: {exc}"
+            self._fall_back(f"psycopg import failed: {exc}")
             return
-        if self.config.postgres is None:
+        postgres = self.config.postgres
+        if postgres is None:
             self._fallback_reason = "postgres eval config missing"
             return
-        creds = parse_env_file(self.config.postgres.env_file)
+        creds = parse_env_file(postgres.env_file)
         required = [
             "SUPABASE_DB_HOST",
             "SUPABASE_DB_PORT",
@@ -7494,8 +8076,38 @@ class EvalLogger:
         ]
         missing = [key for key in required if not creds.get(key)]
         if missing:
-            self._fallback_reason = f"missing Supabase env keys: {', '.join(missing)}"
+            self._fall_back(f"missing Supabase env keys: {', '.join(missing)}")
             return
+        if postgres.verify_server:
+            configured = creds.get("SUPABASE_DB_SSLROOTCERT")
+            if configured:
+                root_path = Path(configured).expanduser()
+                if not root_path.is_file():
+                    raise EvalServerUnverified(
+                        reason=f"root certificate file not found: {configured}",
+                        root_cert=configured,
+                        env_file=postgres.env_file,
+                    )
+                root_cert = str(root_path)
+            else:
+                # The computer's trusted certificates. psycopg[binary] bundles an
+                # OpenSSL whose own certificate folder (/usr/lib/psycopg-openssl)
+                # exists on no normal system, so libpq's sslrootcert=system finds
+                # no roots there; Python's ssl module names the system bundle, or
+                # SSL_CERT_FILE when set. "system" is left to libpq only when
+                # Python finds no bundle file.
+                root_cert = ssl.get_default_verify_paths().cafile or "system"
+            tls = {"sslmode": "verify-full", "sslrootcert": root_cert}
+        else:
+            self._warn(
+                "verify_server = false under [eval.postgres]: the eval database connection is "
+                "encrypted but the server is not verified, so anyone on the network path can "
+                "impersonate it and read or alter what ringer writes"
+            )
+            # Unverified, an impersonator could ask for the password in cleartext;
+            # SCRAM never sends it. A verified server needs no such limit, so md5
+            # and pooler hosts keep working there.
+            tls = {"sslmode": "require", "require_auth": "scram-sha-256"}
         try:
             self._conn = psycopg.connect(
                 host=creds["SUPABASE_DB_HOST"],
@@ -7505,9 +8117,27 @@ class EvalLogger:
                 dbname=creds["SUPABASE_DB_NAME"],
                 autocommit=True,
                 connect_timeout=5,
+                gssencmode="disable",
+                **tls,
             )
         except Exception as exc:
-            self._fallback_reason = f"Supabase connect failed: {exc}"
+            if postgres.verify_server and EVAL_SERVER_WITHOUT_TLS_MARKER in str(exc):
+                raise EvalServerWithoutTls(reason=str(exc)) from exc
+            if postgres.verify_server and EVAL_SERVER_HOST_MISMATCH_MARKER in str(exc):
+                raise EvalServerHostMismatch(reason=str(exc), env_file=postgres.env_file) from exc
+            if postgres.verify_server and any(marker in str(exc) for marker in EVAL_SERVER_UNVERIFIED_MARKERS):
+                raise EvalServerUnverified(
+                    reason=str(exc), root_cert=tls["sslrootcert"], env_file=postgres.env_file
+                ) from exc
+            self._fall_back(f"Supabase connect failed: {exc}")
+
+    def _fall_back(self, reason: str) -> None:
+        self._fallback_reason = reason
+        self._warn(f"eval rows go to {self._fallback_path} instead of Postgres: {reason}")
+
+    @staticmethod
+    def _warn(text: str) -> None:
+        print(f"ringer.py: warning: {text}", file=sys.stderr, flush=True)
 
     def _write_jsonl(self, row: dict[str, Any]) -> None:
         self._fallback_path.parent.mkdir(parents=True, exist_ok=True)
@@ -10817,6 +11447,7 @@ class RingerRunner:
         identity: str,
         dashboard_enabled: bool = True,
         force_browser: bool = False,
+        eval_logger: EvalLogger | None = None,
     ) -> None:
         self.manifest = manifest
         self.config = config
@@ -10851,11 +11482,14 @@ class RingerRunner:
                 preferred_port=config.dashboard_port_base,
                 hud_app_path=config.hud_app_path,
                 force_browser=force_browser,
+                config_path=config.path,
             )
             if dashboard_enabled
             else None
         )
-        self.logger = EvalLogger(config.eval)
+        # run_manifest's callers open the logger before any HUD or worker starts,
+        # so a server that cannot be verified stops the command first.
+        self.logger = eval_logger if eval_logger is not None else EvalLogger(config.eval)
         self.verifier = Verifier()
         self.semaphore = asyncio.Semaphore(manifest.max_parallel)
         self.active_processes: dict[int, asyncio.subprocess.Process] = {}
@@ -11121,7 +11755,12 @@ class RingerRunner:
                     f"{held_count} held lane(s) were never started."
                 )
                 return False
-            await self._cleanup_worktree_on_pass(foundation_runtime)
+            if not await self._cleanup_gate_worktree(foundation_runtime):
+                print(
+                    f"Foundation '{foundation_runtime.task.key}' failed; "
+                    f"{held_count} held lane(s) were never started."
+                )
+                return False
             release.set()
             await asyncio.gather(*held_tasks)
             return True
@@ -11257,7 +11896,12 @@ class RingerRunner:
                     self.state_writer.pilot["status"] = decision
                 self.state_writer.flush()
                 if decision == "approved":
-                    await self._cleanup_worktree_on_pass(pilot_runtime)
+                    if not await self._cleanup_gate_worktree(pilot_runtime):
+                        print(
+                            f"Pilot '{pilot_runtime.task.key}' failed; {held_count} held "
+                            "lane(s) were never started."
+                        )
+                        return False
                     release.set()
                     await asyncio.gather(*held_tasks)
                     return True
@@ -11483,103 +12127,148 @@ class RingerRunner:
         async with self.semaphore:
             if not self._begin_task(runtime):
                 return
-            prepared, prepare_error = (
-                await self._prepare_taskdir(runtime)
-                if prepare_taskdir
-                else (True, None)
-            )
-            if not prepared:
-                await self._record_prepare_error(runtime, prepare_error or "taskdir preparation failed")
-                self._harvest_questions(runtime)
-                return
-            current_spec = runtime.task.spec
-            if revision_note is not None:
-                current_spec = build_retry_spec(runtime.task.spec, revision_note)
-            max_attempts = runtime.task.max_attempts
-            for attempt in range(1, max_attempts + 1):
-                retrying = attempt > 1
-                with self.lock:
-                    runtime.attempts = attempt
-                    runtime.status = "retrying" if retrying else "running"
-                    pre_attempt_tokens = runtime.tokens or 0
-                attempt_started = time.monotonic()
-                worker_started = time.monotonic()
-                worker = await self._run_worker(
-                    runtime,
-                    current_spec,
-                    attempt,
-                    pre_attempt_tokens=pre_attempt_tokens,
+            try:
+                prepared, prepare_error = (
+                    await self._prepare_taskdir(runtime)
+                    if prepare_taskdir
+                    else (True, None)
                 )
-                worker_duration_ms = int((time.monotonic() - worker_started) * 1000)
-                with self.lock:
-                    runtime.worker_pid = None
-                    runtime.status = "verifying"
-                    if worker.tokens is not None:
-                        runtime.tokens = pre_attempt_tokens + worker.tokens
-                violations = await self._task_violations(runtime)
-                if violations:
-                    for violation in violations:
-                        print(violation, flush=True)
+                if not prepared:
+                    await self._record_prepare_error(runtime, prepare_error or "taskdir preparation failed")
+                    # The task has failed already; a refused log adds nothing here.
+                    with contextlib.suppress(WorkerLogRefused):
+                        self._harvest_questions(runtime)
+                    return
+                current_spec = runtime.task.spec
+                if revision_note is not None:
+                    current_spec = build_retry_spec(runtime.task.spec, revision_note)
+                max_attempts = runtime.task.max_attempts
+                for attempt in range(1, max_attempts + 1):
+                    retrying = attempt > 1
                     with self.lock:
-                        for violation in violations:
-                            if violation not in runtime.violations:
-                                runtime.violations.append(violation)
-                    verify = VerifyResult(
-                        ok=False,
-                        check_returncode=1,
-                        check_timed_out=False,
-                        raw_output_excerpt=clip_output("\n".join(violations), 4000),
+                        runtime.attempts = attempt
+                        runtime.status = "retrying" if retrying else "running"
+                        pre_attempt_tokens = runtime.tokens or 0
+                    attempt_started = time.monotonic()
+                    worker_started = time.monotonic()
+                    worker = await self._run_worker(
+                        runtime,
+                        current_spec,
+                        attempt,
+                        pre_attempt_tokens=pre_attempt_tokens,
                     )
-                    check_duration_ms = 0
-                else:
-                    check_started = time.monotonic()
-                    verify = await self.verifier.verify(runtime.task, runtime.taskdir)
-                    check_duration_ms = int((time.monotonic() - check_started) * 1000)
-                verdict = verdict_for(worker, verify)
-                with self.lock:
-                    runtime.last_check_returncode = verify.check_returncode
-                    runtime.last_check_timed_out = verify.check_timed_out
-                    runtime.last_check_output = verify.raw_output_excerpt
-                duration_ms = int((time.monotonic() - attempt_started) * 1000)
-                self._log_attempt(
-                    runtime,
-                    current_spec,
-                    retrying,
-                    worker,
-                    verify,
-                    verdict,
-                    duration_ms,
-                    attempt_started=attempt_started,
-                    check_duration_ms=check_duration_ms,
-                    worker_duration_ms=worker_duration_ms,
-                )
-                self._record_attempt_outcome(verdict)
-                if verdict == "PASS":
-                    self._harvest_deliverables_on_pass(runtime)
+                    worker_duration_ms = int((time.monotonic() - worker_started) * 1000)
                     with self.lock:
-                        runtime.status = "pass"
+                        runtime.worker_pid = None
+                        runtime.status = "verifying"
+                        if worker.tokens is not None:
+                            runtime.tokens = pre_attempt_tokens + worker.tokens
+                    violations = await self._task_violations(runtime)
+                    if violations:
+                        for violation in violations:
+                            print(violation, flush=True)
+                        with self.lock:
+                            for violation in violations:
+                                if violation not in runtime.violations:
+                                    runtime.violations.append(violation)
+                        verify = VerifyResult(
+                            ok=False,
+                            check_returncode=1,
+                            check_timed_out=False,
+                            raw_output_excerpt=clip_output("\n".join(violations), 4000),
+                        )
+                        check_duration_ms = 0
+                    else:
+                        check_started = time.monotonic()
+                        verify = await self.verifier.verify(runtime.task, runtime.taskdir)
+                        check_duration_ms = int((time.monotonic() - check_started) * 1000)
+                    verdict = verdict_for(worker, verify)
+                    with self.lock:
+                        runtime.last_check_returncode = verify.check_returncode
+                        runtime.last_check_timed_out = verify.check_timed_out
+                        runtime.last_check_output = verify.raw_output_excerpt
+                    duration_ms = int((time.monotonic() - attempt_started) * 1000)
+                    # The identity line goes in before the harvest so the harvested
+                    # log carries it. The row is written once the pass-time steps are
+                    # done, so a refused log in any step leaves an ERROR row that
+                    # agrees with the state.
+                    try:
+                        self._append_identity_line(runtime, worker)
+                        if verdict == "PASS":
+                            self._harvest_deliverables_on_pass(runtime)
+                            with self.lock:
+                                runtime.status = "pass"
+                                runtime.final_verdict = verdict
+                                runtime.ended_at_monotonic = time.monotonic()
+                            self._harvest_questions(runtime)
+                            if runtime.task.key not in {
+                                self.manifest.pilot,
+                                self.manifest.foundation,
+                            }:
+                                await self._cleanup_worktree_on_pass(runtime)
+                            self._record_attempt_outcome(verdict)
+                            return
+                    except WorkerLogRefused as exc:
+                        worker = dataclass_replace(worker, error=exc.task_error())
+                        verdict = verdict_for(worker, verify)
+                        raise
+                    finally:
+                        self._log_attempt(
+                            runtime,
+                            current_spec,
+                            retrying,
+                            worker,
+                            verify,
+                            verdict,
+                            duration_ms,
+                            attempt_started=attempt_started,
+                            check_duration_ms=check_duration_ms,
+                            worker_duration_ms=worker_duration_ms,
+                        )
+                    self._record_attempt_outcome(verdict)
+                    if attempt < max_attempts and verdict in {"FAIL", "TIMEOUT"}:
+                        # The policy is calibrated on first-attempt evidence only.
+                        skip_retry = attempt == 1 and self._should_skip_retry(runtime, verify, verdict)
+                        if not skip_retry:
+                            failure_context = build_failure_context(runtime.log_path, verify.raw_output_excerpt)
+                            current_spec = build_retry_spec(runtime.task.spec, failure_context)
+                            continue
+                    with self.lock:
+                        runtime.status = "fail"
                         runtime.final_verdict = verdict
                         runtime.ended_at_monotonic = time.monotonic()
-                    self._harvest_questions(runtime)
-                    if runtime.task.key not in {
-                        self.manifest.pilot,
-                        self.manifest.foundation,
-                    }:
-                        await self._cleanup_worktree_on_pass(runtime)
+                    with contextlib.suppress(WorkerLogRefused):
+                        self._harvest_questions(runtime)
                     return
-                if attempt < max_attempts and verdict in {"FAIL", "TIMEOUT"}:
-                    # The policy is calibrated on first-attempt evidence only.
-                    skip_retry = attempt == 1 and self._should_skip_retry(runtime, verify, verdict)
-                    if not skip_retry:
-                        failure_context = build_failure_context(runtime.log_path, verify.raw_output_excerpt)
-                        current_spec = build_retry_spec(runtime.task.spec, failure_context)
-                        continue
-                with self.lock:
-                    runtime.status = "fail"
-                    runtime.final_verdict = verdict
-                    runtime.ended_at_monotonic = time.monotonic()
-                self._harvest_questions(runtime)
-                return
+            except WorkerLogRefused as exc:
+                self._fail_on_refused_log(runtime, exc)
+                self._record_attempt_outcome("ERROR")
+                with contextlib.suppress(WorkerLogRefused):
+                    self._harvest_questions(runtime)
+
+    def _fail_on_refused_log(self, runtime: TaskRuntime, exc: WorkerLogRefused) -> None:
+        error = exc.task_error()
+        with self.lock:
+            runtime.attempts = runtime.attempts or 1
+            runtime.worker_pid = None
+            runtime.status = "fail"
+            runtime.final_verdict = "ERROR"
+            runtime.setup_error = error
+            runtime.ended_at_monotonic = time.monotonic()
+        print(f"[ringer.py] {error}: {runtime.task.key}", file=sys.stderr)
+
+    async def _cleanup_gate_worktree(self, runtime: TaskRuntime) -> bool:
+        """Remove the pilot's or foundation's worktree, which outlives its task.
+
+        False when its worker log was refused: the task fails, as it would
+        have inside _run_task, and the held lanes do not start.
+        """
+        try:
+            await self._cleanup_worktree_on_pass(runtime)
+        except WorkerLogRefused as exc:
+            self._fail_on_refused_log(runtime, exc)
+            return False
+        return True
 
     def _should_skip_retry(
         self, runtime: TaskRuntime, verify: VerifyResult, verdict: str
@@ -11654,25 +12343,33 @@ class RingerRunner:
             expect_files = tuple(candidates)
         for expect_path in expect_files:
             source = Verifier._expect_file_path(runtime.taskdir, expect_path)
+            # A worker can replace its own log with a link to a file outside the
+            # task folder, so the log is judged by lstat, as the renderer does.
+            # A planted link or non-file is skipped like any other non-file,
+            # before its target's size can reach the notes.
+            worker_log = is_worker_log(source)
             try:
-                stat = source.stat()
+                info = source.lstat() if worker_log else source.stat()
             except OSError:
                 continue
-            if not source.is_file():
+            if not stat.S_ISREG(info.st_mode) or (worker_log and info.st_nlink != 1):
                 continue
-            if stat.st_size > DELIVERABLE_MAX_BYTES:
+            if info.st_size > DELIVERABLE_MAX_BYTES:
                 notes.append(
                     f"{source.name} was not copied because it is larger than 20 MB "
-                    f"({stat.st_size:,} bytes)."
+                    f"({info.st_size:,} bytes)."
                 )
                 continue
             target = target_dir / source.name
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, target)
+                if worker_log:
+                    copy_worker_log(source, target)
+                else:
+                    shutil.copy2(source, target)
                 copied_size = target.stat().st_size
             except OSError as exc:
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] deliverable copy failed for {source.name}: {exc}\n",
                 )
@@ -11861,7 +12558,7 @@ class RingerRunner:
             stdout, _ = await proc.communicate()
             if proc.returncode != 0:
                 message = stdout.decode("utf-8", errors="replace")
-                append_text(runtime.log_path, f"[ringer.py] git worktree add failed:\n{message}\n")
+                append_worker_log(runtime.log_path, f"[ringer.py] git worktree add failed:\n{message}\n")
                 return False, message.strip() or "git worktree add failed"
             if (
                 self.manifest.foundation
@@ -11927,7 +12624,7 @@ class RingerRunner:
         stdout, _ = await proc.communicate()
         if proc.returncode != 0:
             message = stdout.decode("utf-8", errors="replace")
-            append_text(runtime.log_path, f"[ringer.py] git worktree remove failed:\n{message}\n")
+            append_worker_log(runtime.log_path, f"[ringer.py] git worktree remove failed:\n{message}\n")
 
     def _snapshot_worktree_reports(self, runtime: TaskRuntime) -> None:
         copied: dict[str, Path] = {}
@@ -11941,7 +12638,7 @@ class RingerRunner:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
             except OSError as exc:
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] report snapshot failed for {report_name}: {exc}\n",
                 )
@@ -11960,12 +12657,11 @@ class RingerRunner:
             runtime.ended_at_monotonic = time.monotonic()
         # The worker log is where every other surface (HUD activity,
         # log_tail, post-mortems) looks first — leave the reason there too.
-        with contextlib.suppress(Exception):
-            append_text(
-                runtime.log_path,
-                f"[ringer.py] task setup failed before any worker could "
-                f"spawn: {error}\n",
-            )
+        append_worker_log(
+            runtime.log_path,
+            f"[ringer.py] task setup failed before any worker could "
+            f"spawn: {error}\n",
+        )
         verify = VerifyResult(
             ok=False,
             check_returncode=None,
@@ -12056,8 +12752,6 @@ class RingerRunner:
                 steering_line = "[ringer.py] steering: no profile matched\n"
             with self.lock:
                 runtime.steering = steering_state
-            with contextlib.suppress(Exception):
-                append_text(log_path, steering_line)
         with self.lock:
             runtime.last_worker_command = list(cmd)
         display_cmd = [
@@ -12068,19 +12762,36 @@ class RingerRunner:
             )
             for part in cmd
         ]
-        append_text(
-            log_path,
-            "\n"
-            f"[ringer.py] attempt {attempt} started {datetime.now(timezone.utc).isoformat()}\n"
-            f"[ringer.py] engine: {runtime.task.engine}\n"
-            f"[ringer.py] command: {shell_command_for_display(display_cmd)} < /dev/null\n",
-        )
         capture = RollingBytes(max_bytes=1_000_000)
-        try:
-            log_fh = log_path.open("ab")
-        except OSError as exc:
-            return WorkerResult(returncode=None, timed_out=False, tokens=None, error=str(exc))
-        async with AsyncFileCloser(log_fh):
+
+        @contextlib.asynccontextmanager
+        async def worker_log():
+            # Keep ownership of the attempt's descriptor through every write,
+            # including flush/close, without treating spawn errors as log errors.
+            fd = open_worker_log(log_path, WORKER_LOG_APPEND)
+            try:
+                log_fh = os.fdopen(fd, "ab")
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise WorkerLogRefused("unwritable") from exc
+            try:
+                async with AsyncFileCloser(log_fh):
+                    yield log_fh
+            except OSError as exc:
+                raise WorkerLogRefused("unwritable") from exc
+
+        async with worker_log() as log_fh:
+            if self.config.steering.dir is not None:
+                log_fh.write(steering_line.encode("utf-8", errors="replace"))
+            header = (
+                "\n"
+                f"[ringer.py] attempt {attempt} started {datetime.now(timezone.utc).isoformat()}\n"
+                f"[ringer.py] engine: {runtime.task.engine}\n"
+                f"[ringer.py] command: {shell_command_for_display(display_cmd)} < /dev/null\n"
+            )
+            log_fh.write(header.encode("utf-8", errors="replace"))
+            log_fh.flush()
             master_fd: int | None = None
             slave_fd: int | None = None
             try:
@@ -12136,18 +12847,27 @@ class RingerRunner:
                     pre_attempt_tokens=pre_attempt_tokens,
                 )
             )
+            waiter = asyncio.create_task(proc.wait())
             timed_out = False
+            deadline = time.monotonic() + runtime.task.timeout_s
             try:
+                # Observe output failures immediately, even while the worker is sleeping.
+                done, _ = await asyncio.wait(
+                    (reader, waiter), timeout=runtime.task.timeout_s,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if reader in done:
+                    await reader
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=runtime.task.timeout_s)
+                    await asyncio.wait_for(
+                        asyncio.shield(waiter), timeout=max(0, deadline - time.monotonic())
+                    )
                 except asyncio.TimeoutError:
                     timed_out = True
                     terminate_process_group(proc)
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=5)
-                    except asyncio.TimeoutError:
+                    if not await wait_for_process_exit(proc, timeout=5):
                         kill_process_group(proc)
-                        await proc.wait()
+                        await wait_for_process_exit(proc)
                 try:
                     async with asyncio.timeout(5):
                         if master_fd is not None and slave_fd is not None:
@@ -12164,27 +12884,39 @@ class RingerRunner:
                     reader.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await reader
+            except OSError as exc:
+                kill_process_group(proc)
+                await wait_for_process_exit(proc)
+                # Empty the dead worker's pipe so its transport sees EOF and
+                # closes. A detached grandchild can hold the pipe open, so stop
+                # after the same grace the reader gets.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(discard_output(proc), timeout=5)
+                raise WorkerLogRefused("unwritable") from exc
             finally:
-                if not reader.done():
-                    reader.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await reader
+                for pending in (reader, waiter):
+                    if not pending.done():
+                        pending.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, OSError):
+                        await pending
                 # Only after the reader closed the master: on macOS, closing the
                 # last slave handle over unread output blocks the event loop.
                 if slave_fd is not None:
                     os.close(slave_fd)
-                # A live process remains registered for kill_all_workers(), which
-                # owns cancellation cleanup.  Completed workers can be released
-                # here on the ordinary and timeout paths.
+                # Cancellation leaves live workers registered for run()'s
+                # existing signal cleanup to terminate and reap.
                 if proc.returncode is not None:
                     self.active_processes.pop(proc.pid, None)
                     close_subprocess_transport(proc)
-        output_tail = capture.text()
-        tokens = capture.tokens
-        reported_model = parse_reported_model(output_tail, engine.model_report_regex)
-        if timed_out:
-            append_text(log_path, f"\n[ringer.py] worker timed out after {runtime.task.timeout_s}s\n")
-        append_text(log_path, f"[ringer.py] attempt {attempt} exited rc={proc.returncode}\n")
+            output_tail = capture.text()
+            tokens = capture.tokens
+            reported_model = parse_reported_model(output_tail, engine.model_report_regex)
+            if timed_out:
+                log_fh.write(
+                    f"\n[ringer.py] worker timed out after {runtime.task.timeout_s}s\n".encode("utf-8")
+                )
+            log_fh.write(f"[ringer.py] attempt {attempt} exited rc={proc.returncode}\n".encode("utf-8"))
+            log_fh.flush()
         return WorkerResult(
             returncode=proc.returncode,
             timed_out=timed_out,
@@ -12348,16 +13080,29 @@ class RingerRunner:
         )
         if runtime.task.redact_spec and check_output_excerpt:
             check_output_excerpt = "[redacted check output]"
-        engine = self.config.engines.get(runtime.task.engine)
-        resolved_model = resolved_task_model(
-            runtime.task,
-            engine,
-            runtime.last_worker_command,
-        )
-        reported_model = model_log_text(worker.reported_model) or None
-        mismatch = bool(reported_model and resolved_model and reported_model != resolved_model)
-        stamped_model = reported_model or resolved_model
-        expected_model = resolved_model if mismatch else None
+        models = self._attempt_models(runtime, worker)
+        stamped_model = models.reported or models.resolved
+        expected_model = models.resolved if models.mismatch else None
+        # A refused steering line still gets this attempt's row, as an ERROR,
+        # and is raised after it so the task ends the same way.
+        refusal: WorkerLogRefused | None = None
+        try:
+            self._write_steering_observation(
+                runtime,
+                resolved_model=stamped_model,
+                retrying=retrying,
+                worker=worker,
+                verify=verify,
+                verdict=verdict,
+                duration_ms=duration_ms,
+            )
+        except WorkerLogRefused as exc:
+            refusal = exc
+        except Exception:
+            pass
+        if refusal is not None:
+            worker = dataclass_replace(worker, error=refusal.task_error())
+            verdict = verdict_for(worker, verify)
         reasoning_effort = effective_reasoning_effort_from_command(
             runtime.last_worker_command
         )
@@ -12376,7 +13121,7 @@ class RingerRunner:
                 else None
             ),
             "model": stamped_model,
-            "model_mismatch": mismatch,
+            "model_mismatch": models.mismatch,
             "reasoning_effort": reasoning_effort,
             "missing_expect_files": list(verify.missing_files),
             "verdict": verdict,
@@ -12390,13 +13135,6 @@ class RingerRunner:
             if overflow > 0:
                 # Keep attempt 1: it is the baseline needed to explain a rescue.
                 del runtime.attempt_records[1 : 1 + overflow]
-        if mismatch:
-            with contextlib.suppress(Exception):
-                append_text(
-                    runtime.log_path,
-                    f"[ringer.py] identity: harness reported {reported_model} "
-                    f"but manifest/config expected {resolved_model}\n",
-                )
         notes_parts = [
             f"retry={'true' if retrying else 'false'}",
             f"worker_returncode={worker.returncode}",
@@ -12411,16 +13149,6 @@ class RingerRunner:
             notes_parts.append(f"missing_expect_files={json.dumps(list(verify.missing_files))}")
         notes_parts.append("raw_check_output_first_2000_chars:")
         notes_parts.append(verify.raw_output_excerpt)
-        with contextlib.suppress(Exception):
-            self._write_steering_observation(
-                runtime,
-                resolved_model=stamped_model,
-                retrying=retrying,
-                worker=worker,
-                verify=verify,
-                verdict=verdict,
-                duration_ms=duration_ms,
-            )
         self.logger.log_attempt(
             {
                 "run_id": self.run_id,
@@ -12440,7 +13168,7 @@ class RingerRunner:
                 "notes": "\n".join(notes_parts),
                 "orchestrator": self.identity,
                 "model": stamped_model,
-                "reported_model": reported_model,
+                "reported_model": models.reported,
                 "expected_model": expected_model,
                 "reasoning_effort": reasoning_effort,
                 "task_type": runtime.task.task_type,
@@ -12449,6 +13177,29 @@ class RingerRunner:
                 "check_returncode": verify.check_returncode,
             }
         )
+        if refusal is not None:
+            raise refusal
+
+    def _attempt_models(self, runtime: TaskRuntime, worker: WorkerResult) -> AttemptModels:
+        return AttemptModels(
+            reported=model_log_text(worker.reported_model) or None,
+            resolved=resolved_task_model(
+                runtime.task,
+                self.config.engines.get(runtime.task.engine),
+                runtime.last_worker_command,
+            ),
+        )
+
+    def _append_identity_line(self, runtime: TaskRuntime, worker: WorkerResult) -> None:
+        """Note in the worker log a harness that reported another model than
+        the one expected. Raises WorkerLogRefused like append_worker_log."""
+        models = self._attempt_models(runtime, worker)
+        if models.mismatch:
+            append_worker_log(
+                runtime.log_path,
+                f"[ringer.py] identity: harness reported {models.reported} "
+                f"but manifest/config expected {models.resolved}\n",
+            )
 
     def _write_steering_observation(
         self,
@@ -12503,11 +13254,10 @@ class RingerRunner:
             )
             append_text(path, json.dumps(row, sort_keys=True) + "\n")
         except Exception as exc:
-            with contextlib.suppress(Exception):
-                append_text(
-                    runtime.log_path,
-                    f"[ringer.py] steering: observation write failed {exc}\n",
-                )
+            append_worker_log(
+                runtime.log_path,
+                f"[ringer.py] steering: observation write failed {exc}\n",
+            )
 
     def _task_runtime(self, task: TaskSpec) -> TaskRuntime:
         taskdir = self._taskdir(task)
@@ -13153,46 +13903,142 @@ def read_dashboard_html() -> str:
         return MINIMAL_DASHBOARD_HTML
 
 
-def tail_lines(path: Path, line_count: int) -> list[str]:
-    if line_count <= 0 or not path.exists():
-        return []
+class WorkerLogRefused(Exception):
+    """A worker log could not safely be opened or written."""
+
+    def task_error(self) -> str:
+        """The error a task that ends on this refusal records."""
+        return f"worker log refused ({self})"
+
+
+# macOS and Linux, the supported runtimes, have all three flags. Windows has
+# none of them: there the helpers still refuse a non-regular or hard-linked log
+# after opening it, but cannot refuse a symlink. O_BINARY (Windows only) keeps
+# the log's bytes untranslated, as the binary-mode opens these helpers replace did.
+WORKER_LOG_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+WORKER_LOG_OPEN_FLAGS = (
+    getattr(os, "O_NOFOLLOW", 0)
+    | WORKER_LOG_NONBLOCK
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+WORKER_LOG_APPEND = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+
+
+def open_worker_log(path: Path, access: int) -> int:
+    """Open a worker log with access (WORKER_LOG_APPEND or os.O_RDONLY), refusing
+    a symlink, a hard link or anything but a regular file."""
+    fd = None
     try:
-        with path.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - 8192))
-            data = fh.read()
+        # 0o666 under the umask is the mode Path.open("a") gave worker logs
+        # before, so setups that read logs from another account keep working.
+        fd = os.open(path, access | WORKER_LOG_OPEN_FLAGS, 0o666)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise WorkerLogRefused("not a regular file")
+        if info.st_nlink != 1:
+            raise WorkerLogRefused("hard-linked")
+        if WORKER_LOG_NONBLOCK:
+            os.set_blocking(fd, True)
+        result, fd = fd, None
+        return result
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            reason = "symlink"
+        elif exc.errno in (errno.EISDIR, errno.ENXIO, errno.ENODEV, errno.EOPNOTSUPP):
+            reason = "not a regular file"
+        else:
+            reason = "unwritable"
+        raise WorkerLogRefused(reason) from exc
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def append_worker_log(path: Path, text: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise WorkerLogRefused("unwritable") from exc
+    fd = open_worker_log(path, WORKER_LOG_APPEND)
+    try:
+        data = memoryview(text.encode("utf-8", errors="replace"))
+        while data:
+            written = os.write(fd, data)
+            if written <= 0:
+                raise WorkerLogRefused("unwritable")
+            data = data[written:]
+    except OSError as exc:
+        raise WorkerLogRefused("unwritable") from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError as exc:
+            raise WorkerLogRefused("unwritable") from exc
+
+
+def read_worker_log_tail(path: Path, max_bytes: int) -> bytes:
+    if max_bytes <= 0:
+        return b""
+    try:
+        fd = open_worker_log(path, os.O_RDONLY)
+    except WorkerLogRefused:
+        # Readers show a refused or missing log as empty; only writers fail the task.
+        return b""
+    try:
+        return read_open_worker_log_tail(fd, max_bytes)
     except OSError:
+        return b""
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def read_open_worker_log_tail(fd: int, max_bytes: int) -> bytes:
+    """The last max_bytes of the log open on fd, read from its fstat size."""
+    size = os.fstat(fd).st_size
+    os.lseek(fd, max(0, size - max_bytes), os.SEEK_SET)
+    chunks = []
+    remaining = min(size, max_bytes)
+    while remaining:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def copy_worker_log(source: Path, target: Path) -> None:
+    """Copy a worker log without following a link planted in its place,
+    keeping the mode and mtime shutil.copy2 would have kept."""
+    fd = open_worker_log(source, os.O_RDONLY)
+    try:
+        info = os.fstat(fd)
+        data = read_open_worker_log_tail(fd, DELIVERABLE_MAX_BYTES)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    target.write_bytes(data)
+    os.chmod(target, stat.S_IMODE(info.st_mode))
+    os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+def tail_lines(path: Path, line_count: int) -> list[str]:
+    if line_count <= 0:
         return []
+    data = read_worker_log_tail(path, 8192)
     text = data.decode("utf-8", errors="replace")
     return text.splitlines()[-line_count:]
 
 
 def tail_file_text(path: Path, max_bytes: int) -> str:
-    if max_bytes <= 0 or not path.exists():
-        return ""
-    try:
-        with path.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - max_bytes))
-            data = fh.read()
-    except OSError:
-        return ""
-    return data.decode("utf-8", errors="replace")
+    return read_worker_log_tail(path, max_bytes).decode("utf-8", errors="replace")
 
 
 def tail_text(path: Path, max_bytes: int = 6000, line_count: int = 40) -> str:
-    if not path.exists():
-        return ""
-    try:
-        with path.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - max_bytes))
-            data = fh.read()
-    except OSError:
-        return ""
+    data = read_worker_log_tail(path, max_bytes)
     return "\n".join(data.decode("utf-8", errors="replace").splitlines()[-line_count:])
 
 
@@ -14327,6 +15173,34 @@ def close_subprocess_transport(proc: asyncio.subprocess.Process) -> None:
         transport.close()
 
 
+PROCESS_EXIT_POLL_S = 0.05
+
+
+async def wait_for_process_exit(proc: asyncio.subprocess.Process, timeout: float | None = None) -> bool:
+    """Wait until proc itself has exited; False if timeout passes first.
+
+    On Python 3.12, a Process.wait() started before the worker exits also
+    waits for every pipe to close, so it does not return while a detached
+    grandchild (setsid, ssh -f) still holds the worker's stdout; only a wait
+    started after the exit returns at once. returncode is set as soon as the
+    worker is reaped, and asyncio offers no event for that, so poll it.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while proc.returncode is None:
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(PROCESS_EXIT_POLL_S)
+    return True
+
+
+async def discard_output(proc: asyncio.subprocess.Process) -> None:
+    """Read proc's stdout to EOF in chunks, keeping none of it in memory."""
+    if proc.stdout is None:
+        return
+    while await proc.stdout.read(65536):
+        pass
+
+
 def shell_command_for_display(parts: Iterable[str]) -> str:
     return " ".join(shlex.quote(part) for part in parts)
 
@@ -14828,13 +15702,8 @@ def print_packet_report(packet: ContextPacket, workdir: Path) -> None:
 
 
 def codex_usage_from_log(path: Path) -> dict[str, int] | None:
-    try:
-        lines = path.read_text(
-            encoding="utf-8",
-            errors="replace",
-        ).splitlines()
-    except OSError:
-        return None
+    # The answer worker owns this log, so read all of it like any worker log.
+    lines = read_worker_log_tail(path, sys.maxsize).decode("utf-8", errors="replace").splitlines()
     totals = {
         "input_tokens": 0,
         "cached_input_tokens": 0,
@@ -14951,6 +15820,8 @@ def run_one_request(config: AppConfig, args: argparse.Namespace) -> int:
         config,
         [workdir, *args.source, *args.state],
     )
+    # Same as `run`: connect to the eval database before anything starts.
+    eval_logger = EvalLogger(config.eval)
     # Same as `run`: a worker never starts while the watch page is dark.
     ensure_hud_running(config, open_browser=False)
     result = asyncio.run(
@@ -14960,6 +15831,7 @@ def run_one_request(config: AppConfig, args: argparse.Namespace) -> int:
             identity=identity,
             dashboard_enabled=True,
             force_browser=False,
+            eval_logger=eval_logger,
         )
     )
     answer_path = workdir / "answer" / "answer.md"
@@ -15173,6 +16045,7 @@ async def run_manifest(
     identity: str,
     dashboard_enabled: bool,
     force_browser: bool,
+    eval_logger: EvalLogger,
 ) -> int:
     runner = RingerRunner(
         manifest,
@@ -15180,6 +16053,7 @@ async def run_manifest(
         identity=identity,
         dashboard_enabled=dashboard_enabled,
         force_browser=force_browser,
+        eval_logger=eval_logger,
     )
     register_active_run(
         runner.run_id,
@@ -15252,10 +16126,38 @@ def remove_hud_instance_record(state_dir: Path, port: int | None, token: str) ->
             path.unlink()
 
 
-def hud_identity(port: int) -> dict[str, Any] | None:
-    """Return a verified Ringside identity, or None for any other responder."""
+def hud_is_alive(port: int) -> bool:
+    base = f"http://127.0.0.1:{port}"
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/runs", timeout=0.4) as response:
+        with urllib.request.urlopen(f"{base}/healthz", timeout=0.4) as response:
+            return response.status == 200 and json.load(response).get("service") == "ringside"
+    except urllib.error.HTTPError as exc:
+        if exc.code != HTTPStatus.NOT_FOUND:
+            return False
+    except Exception:
+        return False
+    # HUDs from before /healthz answer it with 404 and still serve /api/runs without a token.
+    try:
+        with urllib.request.urlopen(f"{base}/api/runs", timeout=0.4) as response:
+            # Any server can answer 200 here; only Ringside answers with a list of runs.
+            return response.status == 200 and isinstance(json.load(response).get("runs"), list)
+    except Exception:
+        return False
+
+
+def hud_identity(port: int, *, token: str | None = None) -> dict[str, Any] | None:
+    """Return a verified Ringside identity, or None for any other responder.
+
+    /api/runs is a data route, so this needs the HUD's token: the one given, or
+    the port's token file, sent only once /healthz says a Ringside is there.
+    """
+    if token is None and not hud_is_alive(port):
+        return None
+    request = hud_api_request(port, "/api/runs")
+    if token is not None:
+        request.add_header(RINGSIDE_TOKEN_HEADER, token)
+    try:
+        with urllib.request.urlopen(request, timeout=0.4) as response:
             if response.status != 200:
                 return None
             payload = json.loads(response.read().decode("utf-8"))
@@ -15265,10 +16167,6 @@ def hud_identity(port: int) -> dict[str, Any] | None:
             return identity
     except Exception:
         return None
-
-
-def hud_is_alive(port: int) -> bool:
-    return hud_identity(port) is not None
 
 
 def port_is_occupied(port: int) -> bool:
@@ -15289,9 +16187,150 @@ def port_is_occupied(port: int) -> bool:
         return False
 
 
+def hud_api_request(port: int, path: str, *, method: str = "GET") -> urllib.request.Request:
+    """A request to the local HUD on port, signed with that port's token when its file is readable."""
+    token = read_hud_token(port)
+    headers = {RINGSIDE_TOKEN_HEADER: token} if token else {}
+    return urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers, method=method)
+
+
+def mint_launch_code(port: int) -> str | None:
+    """A one-time sign-in code from the HUD on port; None when it cannot give one (an older HUD, no token file)."""
+    if read_hud_token(port) is None:
+        return None  # No request: the HUD refuses it without the token.
+    try:
+        request = hud_api_request(port, "/api/launch", method="POST")
+        with urllib.request.urlopen(request, timeout=1) as response:
+            code = json.load(response).get("code")
+    except Exception:
+        return None
+    return code if isinstance(code, str) and code else None
+
+
+def launch_link(url: str, code: str) -> str:
+    return f"{url}/#launch={code}"
+
+
+def launch_page_dir() -> Path:
+    """Where a launch page goes: a folder the default browser can read a file from.
+
+    The page is written 0600, so the folder only has to let the browser in; where the
+    folder cannot keep that mode, write_launch_page moves the page to the ringer home. Snap and
+    Flatpak browsers, Ubuntu's default Firefox among them, cannot read hidden folders
+    such as ~/.ringer, but both can read the download folder, so Linux uses that when
+    it exists. Passing the one-time URL to xdg-open instead would put the code in a
+    process list any local account can read before the tab redeems it.
+    """
+    if sys.platform.startswith("linux"):
+        home = Path.home()
+        try:
+            named = subprocess.run(
+                ["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True, timeout=2, check=False
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            named = ""  # No xdg-user-dirs; try the usual name.
+        # xdg-user-dir prints the home folder itself when no download folder is set.
+        for candidate in ([Path(named)] if named else []) + [home / "Downloads"]:
+            if candidate != home and candidate.is_dir():
+                return candidate
+    return ringer_home()
+
+
+def launch_page_name(port: int) -> str:
+    return f"ringside-open-{port}.html"
+
+
+def launch_page_path(port: int) -> Path:
+    """The launch page for the server on port."""
+    return launch_page_dir() / launch_page_name(port)
+
+
+def remove_launch_pages(port: int) -> None:
+    """Remove the launch page for port from both folders write_launch_page may have used."""
+    for folder in {launch_page_dir(), ringer_home()}:
+        with contextlib.suppress(OSError):
+            (folder / launch_page_name(port)).unlink()
+
+
+def file_is_private(path: Path) -> bool:
+    """Whether path, as written, is a regular file only this account can read.
+
+    Measured on the file, not assumed from the mode it was created with: a WSL /mnt/c
+    drive reports every file as 0777 whatever mode was asked for. POSIX only: off Linux the
+    page is already in the ringer home, so write_launch_page never asks.
+    """
+    info = os.lstat(path)
+    return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
+
+
+def write_launch_page(port: int, text: str) -> Path:
+    """Write the launch page where the browser can read it, falling back to the ringer home
+    when that folder cannot keep it private; returns the page written."""
+    page = launch_page_path(port)
+    page.parent.mkdir(parents=True, exist_ok=True)
+    write_private_file(page, text)
+    fallback = ringer_home() / page.name
+    if page == fallback or file_is_private(page):
+        return page
+    # A download folder linked into /mnt/c, say: any local account could read the code there.
+    page.unlink()
+    print(
+        f"Ringside: {page.parent} cannot keep the launch page private, so it is in {fallback.parent} instead. "
+        "A snap or Flatpak browser cannot open it there; use the printed link.",
+        file=sys.stderr,
+        flush=True,
+    )
+    fallback.parent.mkdir(parents=True, exist_ok=True)
+    write_private_file(fallback, text)
+    return fallback
+
+
+def open_launch_page(port: int, link: str) -> None:
+    """Open a one-time link through a private file, so the code never shows in a process list."""
+    href = html_escape(link, quote=True)
+    script_link = json.dumps(link).replace("<", "\\u003c")
+    text = (
+        '<!doctype html>\n<meta charset="utf-8">\n<meta name="referrer" content="no-referrer">\n'
+        f'<meta http-equiv="refresh" content="0;url={href}">\n<title>Opening Ringside</title>\n'
+        f"<script>location.replace({script_link});</script>\n"
+        f'<p><a href="{href}">Open Ringside</a></p>\n'
+    )
+    try:
+        page = write_launch_page(port, text)
+    except OSError as exc:
+        print(f"Ringside could not write its launch page ({exc}); open the printed link instead.",
+              file=sys.stderr, flush=True)
+        return
+    # A path, not a file:// URI: wslview and Firefox both handle a plain path.
+    open_in_browser(str(page))
+
+
+def terminal_link(url: str, mint: Callable[[], str | None]) -> str:
+    """A one-time sign-in link on an interactive terminal, the plain URL anywhere else.
+
+    A terminal belongs to its owner. Pipes and hud.log do not: hud.log is created
+    with the default umask, so other accounts can often read it.
+    """
+    if sys.stdout is None or not sys.stdout.isatty():
+        return url
+    code = mint()
+    return launch_link(url, code) if code else url
+
+
+def open_ringside(port: int) -> None:
+    """Open a signed-in tab, or the plain URL when the HUD cannot sign one in (an older HUD)."""
+    url = f"http://127.0.0.1:{port}"
+    code = mint_launch_code(port)
+    if code is None:
+        open_in_browser(url)
+    else:
+        open_launch_page(port, launch_link(url, code))
+
+
 def open_in_browser(url: str) -> None:
     # `open` is the reliable path on macOS; webbrowser can silently no-op
     # depending on how the session was launched (observed during demo prep).
+    # url may also be a local file path (the launch page).
     try:
         if sys.platform == "darwin":
             subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -15408,6 +16447,9 @@ def start_hud_update_maintenance(
                 disk_head = current_repo_head(repo, runner=runner)
                 if not hud_should_restart(recorded_running_head, disk_head, result):
                     continue
+                # The re-exec'd HUD starts with a new token and open tabs sign in again. An open
+                # tab can still send this token to whatever binds the port while it is free, but
+                # a new token means a token captured that way is never accepted afterwards.
                 server.stop()
                 next_env = dict(env)
                 next_env["RINGER_SELF_UPDATED"] = "1"
@@ -15439,10 +16481,12 @@ def spawn_detached_hud(config: AppConfig, *, port: int) -> tuple[bool, Exception
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("ab") as log_file:
-            command = [sys.executable, str(Path(__file__).resolve()), "hud"]
-            if config.path is not None:
-                command.extend(["--config", str(config.path)])
-            command.extend(["--no-open", "--port", str(port)])
+            # The HUD must watch the same state dir as this run, so pass an explicit --config on.
+            config_args = ["--config", str(config.path)] if config.path is not None else []
+            command = [
+                sys.executable, str(Path(__file__).resolve()), *config_args,
+                "hud", "--no-open", "--port", str(port),
+            ]
             subprocess.Popen(
                 command,
                 stdout=log_file,
@@ -15461,8 +16505,8 @@ def spawn_detached_hud(config: AppConfig, *, port: int) -> tuple[bool, Exception
 
 def hud_viewer_seconds_since_ping(port: int) -> float | None:
     """Read the viewer heartbeat, allowing older HUDs to fail the lookup."""
-    url = f"http://127.0.0.1:{port}/api/viewer-status"
-    with urllib.request.urlopen(url, timeout=1) as response:
+    request = hud_api_request(port, "/api/viewer-status")
+    with urllib.request.urlopen(request, timeout=1) as response:
         value = json.load(response).get("seconds_since_viewer")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
@@ -15486,6 +16530,10 @@ def ensure_hud_running(config: AppConfig, *, open_browser: bool) -> None:
     """
     port = config.hud_port
     url = f"http://127.0.0.1:{port}"
+    # Test runs and CI set this so a run never leaves a detached HUD behind.
+    if os.environ.get("RINGER_NO_HUD") == "1":
+        print(f"Ringside: {url} (not started: RINGER_NO_HUD=1)", flush=True)
+        return
     already_alive = hud_is_alive(port)
     spawn_error: Exception | None = None
     verified_alive = already_alive
@@ -15493,9 +16541,9 @@ def ensure_hud_running(config: AppConfig, *, open_browser: bool) -> None:
         verified_alive, spawn_error = spawn_detached_hud(config, port=port)
     if open_browser and not already_alive and verified_alive:
         if not (config.reuse_open_tab and hud_has_recent_viewer(port)):
-            open_in_browser(url)
+            open_ringside(port)
     if verified_alive:
-        print(f"Ringside: {url}", flush=True)
+        print(f"Ringside: {terminal_link(url, lambda: mint_launch_code(port))}", flush=True)
     else:
         detail = f" ({spawn_error})" if spawn_error is not None else ""
         print(
@@ -15543,12 +16591,9 @@ def stop_persistent_hud(config: AppConfig, *, port: int | None) -> int:
             "match; it was not stopped."
         )
         return 1
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{chosen_port}/api/server/stop",
-        data=b"",
-        method="POST",
-        headers={"X-Ringside-Instance": str(identity["instance_token"])},
-    )
+    request = hud_api_request(chosen_port, "/api/server/stop", method="POST")
+    request.data = b""
+    request.add_header("X-Ringside-Instance", str(identity["instance_token"]))
     try:
         with urllib.request.urlopen(request, timeout=1) as response:
             if response.status != 200:
@@ -15599,9 +16644,9 @@ def run_persistent_hud(
                 "(not opening another; use --force-open to open one anyway)"
             )
             return 0
-        print(f"Ringside is already running: {url}")
+        print(f"Ringside is already running: {terminal_link(url, lambda: mint_launch_code(chosen_port))}")
         if open_viewer:
-            open_in_browser(url)
+            open_ringside(chosen_port)
         return 0
     server = PersistentHudServer(
         config.state_dir,
@@ -15613,30 +16658,41 @@ def run_persistent_hud(
     repo_dir = Path(__file__).resolve().parent
     running_head = current_repo_head(repo_dir)
     server.update_status = self_update_dashboard_status(config.state_dir, repo_dir)
-    server.start()
-    verified_identity = hud_identity(chosen_port)
-    if (
-        verified_identity is None
-        or verified_identity.get("instance_token") != server.instance_token
-    ):
-        server.stop()
-        raise RuntimeError(
-            f"Ringside could not be verified after starting on port {chosen_port}"
-        )
-    start_hud_update_maintenance(
-        config,
-        server,
-        recorded_running_head=running_head,
-        repo_dir=repo_dir,
-    )
     stopped_remotely = False
+
+    def stop_like_ctrl_c(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    # The HUD `run` starts is detached, so no Ctrl-C reaches it: kill and shutdown send SIGTERM.
+    # Stop through the same cleanup, or its token file and launch page outlive it.
+    # Only the main thread may set a handler.
+    handles_sigterm = threading.current_thread() is threading.main_thread()
+    previous_sigterm = signal.signal(signal.SIGTERM, stop_like_ctrl_c) if handles_sigterm else None
     try:
+        server.start()
+        # With this server's own token: the file may be unwritable, which start() reports.
+        verified_identity = hud_identity(chosen_port, token=server.access.token)
+        if (
+            verified_identity is None
+            or verified_identity.get("instance_token") != server.instance_token
+        ):
+            raise RuntimeError(
+                f"Ringside could not be verified after starting on port {chosen_port}"
+            )
+        start_hud_update_maintenance(
+            config,
+            server,
+            recorded_running_head=running_head,
+            repo_dir=repo_dir,
+        )
         server.wait_until_stopped()
         stopped_remotely = True
     except KeyboardInterrupt:
         print("\nRingside stopped.")
         return 0
     finally:
+        if handles_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         if not server.shutdown_complete.is_set():
             server.stop()
     if stopped_remotely:
@@ -16191,6 +17247,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         preflight_engine_bins(manifest, config)
+        # Connect once, before the HUD or any worker starts: an eval database
+        # server that cannot be verified stops the run here, with no tokens spent.
+        eval_logger = EvalLogger(config.eval)
         if args.command == "run":
             start_catalog_auto_refresh()
         if dashboard_enabled and not args.browser:
@@ -16202,6 +17261,7 @@ def main(argv: list[str] | None = None) -> int:
                 identity=identity,
                 dashboard_enabled=dashboard_enabled,
                 force_browser=args.browser,
+                eval_logger=eval_logger,
             )
         )
     except KeyboardInterrupt:

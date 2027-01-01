@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -121,15 +121,16 @@ class PersistentHudServerTests(unittest.TestCase):
         return server, port
 
     def test_hud_serves_runs_library_artifacts_logs_and_ringside_page(self) -> None:
-        _server, port = self.start_server()
+        server, port = self.start_server()
+        auth = {ringer.RINGSIDE_TOKEN_HEADER: server.access.token}
         base = f"http://127.0.0.1:{port}"
 
-        with urlopen(f"{base}/", timeout=5) as response:
+        with urlopen(Request(f"{base}/", headers=auth), timeout=5) as response:
             self.assertEqual(200, response.status)
             self.assertEqual("text/html; charset=utf-8", response.headers["Content-Type"])
             self.assertIn("stub ringside page", response.read().decode("utf-8"))
 
-        with urlopen(f"{base}/api/runs", timeout=5) as response:
+        with urlopen(Request(f"{base}/api/runs", headers=auth), timeout=5) as response:
             self.assertEqual(200, response.status)
             self.assertEqual("application/json; charset=utf-8", response.headers["Content-Type"])
             self.assertEqual("no-store", response.headers["Cache-Control"])
@@ -137,13 +138,13 @@ class PersistentHudServerTests(unittest.TestCase):
         self.assertEqual(["live-run", "finished-run"], [item["run_id"] for item in runs_body["runs"]])
         self.assertEqual(os.getpid(), runs_body["active"]["live-run"]["pid"])
 
-        with urlopen(f"{base}/api/library", timeout=5) as response:
+        with urlopen(Request(f"{base}/api/library", headers=auth), timeout=5) as response:
             self.assertEqual(200, response.status)
             self.assertEqual("no-store", response.headers["Cache-Control"])
             library_body = json.loads(response.read().decode("utf-8"))
         self.assertEqual("live", library_body["artifacts"]["Live Run"]["state"])
 
-        with urlopen(f"{base}/artifacts/live.html", timeout=5) as response:
+        with urlopen(Request(f"{base}/artifacts/live.html", headers=auth), timeout=5) as response:
             self.assertEqual(200, response.status)
             self.assertEqual("text/html; charset=utf-8", response.headers["Content-Type"])
             self.assertEqual("no-store", response.headers["Cache-Control"])
@@ -151,12 +152,12 @@ class PersistentHudServerTests(unittest.TestCase):
 
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         self.addCleanup(conn.close)
-        conn.request("GET", "/artifacts/%2e%2e/runs/live-run.json")
+        conn.request("GET", "/artifacts/%2e%2e/runs/live-run.json", headers=auth)
         escape_response = conn.getresponse()
         self.assertEqual(404, escape_response.status)
         escape_response.read()
 
-        with urlopen(f"{base}/logs/live-run/alpha", timeout=5) as response:
+        with urlopen(Request(f"{base}/logs/live-run/alpha", headers=auth), timeout=5) as response:
             self.assertEqual(200, response.status)
             self.assertEqual("text/plain; charset=utf-8", response.headers["Content-Type"])
             self.assertEqual("no-store", response.headers["Cache-Control"])
@@ -164,12 +165,12 @@ class PersistentHudServerTests(unittest.TestCase):
         self.assertEqual(self.log_tail, log_body)
         self.assertNotIn("old-prefix", log_body)
 
-        conn.request("GET", "/logs/live-run/unknown")
+        conn.request("GET", "/logs/live-run/unknown", headers=auth)
         unknown_task = conn.getresponse()
         self.assertEqual(404, unknown_task.status)
         unknown_task.read()
 
-        conn.request("GET", "/logs/unknown-run/alpha")
+        conn.request("GET", "/logs/unknown-run/alpha", headers=auth)
         unknown_run = conn.getresponse()
         self.assertEqual(404, unknown_run.status)
         unknown_run.read()

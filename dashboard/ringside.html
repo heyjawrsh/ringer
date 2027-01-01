@@ -257,13 +257,7 @@ Loading log…</pre
       </form>
     </dialog>
     <script src="/hud.js"></script>
+    <script src="/ringside-session.js"></script>
     <script src="/ringside.js"></script>
-    <script>
-      function pingViewer() {
-        fetch('/api/viewer-ping', {cache: 'no-store'}).catch(() => {});
-      }
-      pingViewer();
-      setInterval(pingViewer, 5000);
-    </script>
   </body>
 </html>
