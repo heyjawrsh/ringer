@@ -215,7 +215,7 @@ Observation rows are evidence inputs only. Writing one never changes a profile.
 
 ## Fail-open guarantee
 
-The entire steering feature is fail-open. With steering unconfigured, Ringer follows its original prompt, log, and state paths without a steering branch. A missing directory, missing profile, unreadable file, malformed or empty profile, rule parse error, directory-creation failure, observation write failure, or any other steering exception never fails, blocks, delays, retries, or otherwise changes the run. The only allowed effect is that no steering is injected or no observation is recorded. Observation-write failures are noted in the task worker log with the `[ringer.py] steering:` prefix when that log remains writable.
+The entire steering feature is fail-open. With steering unconfigured, Ringer follows its original prompt, log, and state paths without a steering branch. A missing directory, missing profile, unreadable file, malformed or empty profile, rule parse error, directory-creation failure, observation write failure, or any other steering exception never fails, blocks, delays, retries, or otherwise changes the run. The only allowed effect is that no steering is injected or no observation is recorded. Observation-write failures are noted in the task worker log with the `[ringer.py] steering:` prefix. The one exception is the worker log itself: if Ringer refuses that log (a symlink, hard link, non-regular or unwritable file), the task fails with `worker log refused`, as it would on any other write to that log.
 
 The worker's stdin remains closed, sandbox selection remains explicit, verification still executes the artifact, and raw worker output remains in the worker log.
 

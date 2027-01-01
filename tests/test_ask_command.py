@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,28 @@ from ringer import TaskSpec
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tests import hud_leak  # noqa: E402
+
+HUDS_BEFORE: frozenset[int] = frozenset()
+
+
+def setUpModule() -> None:
+    global HUDS_BEFORE
+    if hud_leak.SUPPORTED:
+        HUDS_BEFORE = hud_leak.checkout_hud_pids()
+
+
+def tearDownModule() -> None:
+    if hud_leak.SUPPORTED:
+        hud_leak.stop_leaked_huds(HUDS_BEFORE)
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 def toml_string(value: object) -> str:
@@ -27,6 +50,7 @@ def cli_env(home: Path | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env["RINGER_NO_SELF_UPDATE"] = "1"
     env["RINGER_NO_CATALOG_REFRESH"] = "1"
+    env["RINGER_NO_HUD"] = "1"
     if home is not None:
         env["HOME"] = str(home)
     return env
@@ -50,6 +74,10 @@ class AskCommandTests(unittest.TestCase):
                     "[eval]",
                     'backend = "jsonl"',
                     f"jsonl_path = {toml_string(root / 'runs.jsonl')}",
+                    "",
+                    "[hud]",
+                    # Never the real default port, if a HUD does start.
+                    f"port = {free_port()}",
                     "",
                     "[artifact]",
                     f"enabled = {'true' if artifact_enabled else 'false'}",

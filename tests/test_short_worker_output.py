@@ -141,6 +141,30 @@ class ShortWorkerOutputTests(unittest.TestCase):
                     )
                 self.assert_short_output(runner, result)
 
+    def test_a_full_pty_is_drained_before_ringers_handle_closes(self) -> None:
+        # Ringer's drain loop is one event-loop turn from being needed; this test holds it.
+        async def reads_a_turn_later(self: object, proc: object, *args: object, **kwargs: object) -> None:
+            await proc.wait()
+            await asyncio.sleep(0)
+            await TEE(self, proc, *args, **kwargs)
+
+        # A macOS pty holds 1,024 bytes; closing over them takes 0.6 s and drops them.
+        runner = self.runner("import os; os.write(1, b'x' * 1024); os._exit(0)")
+        closes: list[float] = []
+        real_close = os.close
+
+        def close(fd: int) -> None:
+            started = time.monotonic()
+            real_close(fd)
+            closes.append(time.monotonic() - started)
+
+        with mock.patch.object(ringer.RingerRunner, "_tee_stream", reads_a_turn_later), \
+                mock.patch.object(os, "close", close):
+            self.work(runner)
+        log = runner.runtimes[0].log_path.read_text(encoding="utf-8")
+        self.assertIn("x" * 1024, log)
+        self.assertLess(max(closes), 0.3)
+
     def test_many_runs_leave_no_handle_open(self) -> None:
         for name, late in LATE.items():
             with self.subTest(name), late:

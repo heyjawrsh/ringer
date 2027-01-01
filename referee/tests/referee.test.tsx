@@ -46,6 +46,7 @@ async function setup($: Engine, on: On, data: unknown = liveText, now = NOW, ini
   let requests = 0
   let status: string | undefined
   let requestUrl = ''
+  let requestHeaders: Record<string, string> = {}
   let root = '/'
   on('session.root', () => ({ value: root }))
   on('command.register', () => ({ value: { command: 'referee' } }))
@@ -56,6 +57,7 @@ async function setup($: Engine, on: On, data: unknown = liveText, now = NOW, ini
   on('http.fetch', (_, e) => {
     requests++
     requestUrl = e.url
+    requestHeaders = { ...e.init?.headers }
     if (reject) throw new Error('ECONNREFUSED')
     return { value: { ok: true, status: 200, headers: {}, text: payload } }
   })
@@ -63,7 +65,7 @@ async function setup($: Engine, on: On, data: unknown = liveText, now = NOW, ini
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   return { clock, fail: () => { reject = true }, replace: (next: unknown) => { payload = JSON.stringify(next); reject = false },
-    setRoot: (next: string) => { root = next }, requests: () => requests, status: () => status, url: () => requestUrl }
+    setRoot: (next: string) => { root = next }, requests: () => requests, status: () => status, url: () => requestUrl, headers: () => requestHeaders }
 }
 async function drawn($: Engine) {
   const ui = await $.ui.mount(PANE)
@@ -228,6 +230,24 @@ test('closed pane with status disabled stops fetching; commands open and summari
   await world.clock.advance(3000)
   expect(world.requests()).toBe(2)
   expect(world.status()).toBeUndefined()
+})
+
+test('polls send the current token of the configured port, and none without a file', { options: { port: 8765 } }, async ($, on) => {
+  const files: Record<string, string> = { '/scratch/hud-token-8700': 'other-port', '/scratch/hud-token-8765': 'first\n' }
+  on('env.get', (_, e) => ({ value: e.name === 'RINGER_HOME' ? '/scratch' : '/home/me' }))
+  on('fs.read', (_, e) => {
+    const text = files[e.path]
+    if (text === undefined) throw new Error('ENOENT')
+    return { value: text }
+  })
+  const world = await setup($, on)
+  expect(world.headers()['X-Ringside-Token']).toBe('first')
+  files['/scratch/hud-token-8765'] = 'second'
+  await world.clock.advance(1000)
+  expect(world.headers()['X-Ringside-Token']).toBe('second')
+  delete files['/scratch/hud-token-8765']
+  await world.clock.advance(1000)
+  expect(world.headers()['X-Ringside-Token']).toBeUndefined()
 })
 
 test('unknown task status is literal, never derived from worker exit code', async ($, on) => {

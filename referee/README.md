@@ -1,7 +1,9 @@
 # Referee
 
 Referee is a Claude Code function-hooks plugin that shows Ringer beside the chat.
-It reads Ringside's `/api/runs` endpoint. Ringside supplies run state and active-run membership.
+It reads Ringside's `/api/runs` endpoint, signed with the token Ringside writes to
+`~/.ringer/hud-token-<port>` (`$RINGER_HOME` when set). Ringside supplies run state
+and active-run membership.
 
 ## Install locally
 
@@ -81,8 +83,9 @@ from Ringside text before drawing.
 ## What it does not do
 
 Referee does not launch workers, retry tasks, or change Ringer
-state. Commands displayed in the pane are instructions for you to run. It never
-reads `~/.ringer` files or derives a pass from an exit code. It makes only local
+state. Commands displayed in the pane are instructions for you to run. The sign-in
+token is the only `~/.ringer` file it reads, and it never derives a pass from an
+exit code. It makes only local
 HTTP GET requests and does not use subprocesses or filesystem writes.
 
 Known limit: a SIGKILLed orchestrator stays in `active`, so its run still reads

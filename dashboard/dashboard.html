@@ -1430,6 +1430,7 @@
       </div>
     </div>
   </div>
+  <script src="/ringside-session.js"></script>
   <script>
     const app = document.getElementById("app");
     const headline = document.getElementById("headline");
@@ -1471,10 +1472,13 @@
     const TAURI_CONVERT_FILE_SRC = window.__TAURI__?.core?.convertFileSrc;
     const IS_TAURI = Boolean(TAURI_INVOKE);
     const INLINE_FRAME_ATTR = "src" + "doc";
+    // Inline worker HTML would run with this page's origin and session, so it gets no scripts.
+    const INLINE_FRAME_SANDBOX = "allow-same-origin allow-popups allow-popups-to-escape-sandbox";
     const REPORT_FILE_NAMES = ["report.md", "report.html"];
     const RUNNING_LOG_STATUSES = new Set(["running", "retrying"]);
 
     let currentRuns = [];
+    let signedOut = false;
     const runNodes = new Map();
     let emptyNode = app.querySelector(".empty");
     let openTaskRef = null;
@@ -1763,7 +1767,7 @@
       const href = workerLogHttpHref(run, task);
       if (!href) throw new Error("worker log key not recorded");
       const separator = href.includes("?") ? "&" : "?";
-      const response = await fetch(`${href}${separator}t=${Date.now()}`, {cache: "no-store"});
+      const response = await ringsideSession.fetch(`${href}${separator}t=${Date.now()}`, {cache: "no-store"});
       if (!response.ok) throw new Error(`worker log ${response.status}`);
       return response.text();
     }
@@ -2225,6 +2229,10 @@
         setText(headline, "Ringside mission control");
         setText(subtitle, "no ringers running");
       }
+      if (signedOut) {
+        setText(headline, "Signed out");
+        setText(subtitle, ringsideSession.signedOutMessage);
+      }
       setText(runCounts, `${plural(countedRuns.length, "ringer", "ringers")} · ${plural(agents, "agent", "agents")}`);
       const maxElapsed = runs.reduce((max, run) => Math.max(max, Number(run.elapsed_s || 0)), 0);
       setText(clock, fmtElapsed(maxElapsed));
@@ -2364,7 +2372,7 @@
       modelsRefreshInFlight = true;
       setText(modelsState, modelsPayload ? "refreshing models..." : "loading models...");
       try {
-        const response = await fetch(`/api/models?t=${Date.now()}`, {cache: "no-store"});
+        const response = await ringsideSession.fetch(`/api/models?t=${Date.now()}`, {cache: "no-store"});
         modelsPayload = await response.json();
         modelsLastFetchMs = Date.now();
       } catch (err) {
@@ -2687,7 +2695,7 @@
         const text = await tauriInvoke("read_artifact_library");
         return JSON.parse(text);
       }
-      const response = await fetch(`/artifacts/library.json?t=${Date.now()}`, {cache: "no-store"});
+      const response = await ringsideSession.fetch(`/artifacts/library.json?t=${Date.now()}`, {cache: "no-store"});
       if (!response.ok) throw new Error(`library ${response.status}`);
       return response.json();
     }
@@ -2711,7 +2719,7 @@
 
     async function readArtifactHtml(path) {
       const href = artifactHttpHref(path);
-      const response = await fetch(`${href}?t=${Date.now()}`, {cache: "no-store"});
+      const response = await ringsideSession.fetch(`${href}?t=${Date.now()}`, {cache: "no-store"});
       if (!response.ok) throw new Error(`artifact ${response.status}`);
       return response.text();
     }
@@ -2795,7 +2803,8 @@
       const port = dashboardPort(run);
       if (!run || run.state !== "live" || !port) return "";
       const runName = sanitizeArtifactName(run.run_name || artifact?.name || "artifact");
-      return `http://127.0.0.1:${port}/artifacts/live/${encodeURIComponent(runName)}.html`;
+      // A frame cannot send the token header, so it loads through the session's artifact key.
+      return new URL(ringsideSession.artifactPath(`/artifacts/live/${encodeURIComponent(runName)}.html`), window.location.origin).href;
     }
 
     function artifactVersionLabel(version) {
@@ -2962,6 +2971,8 @@
       const frame = ensureArtifactFrame();
       if (opts.force || lastArtifactPath !== path || displayedArtifactSrc !== href) {
         frame.removeAttribute(INLINE_FRAME_ATTR);
+        // URL frames show ringer's live page, which needs its meta refresh, or a Tauri asset on another origin.
+        frame.removeAttribute("sandbox");
         const src = opts.force && opts.cacheBust !== false ? cacheBustHref(href, "ringside") : href;
         frame.setAttribute("src", src);
         displayedArtifactSrc = href;
@@ -2985,6 +2996,7 @@
       const staticHtml = stripMetaRefresh(html);
       if (opts.force || lastArtifactPath !== path || displayedArtifactHtml !== staticHtml || displayedArtifactSrc !== null) {
         frame.removeAttribute("src");
+        frame.setAttribute("sandbox", INLINE_FRAME_SANDBOX);
         frame[INLINE_FRAME_ATTR] = opts.force ? `${staticHtml}\n<!-- ringside-refresh:${Date.now()} -->` : staticHtml;
         displayedArtifactHtml = staticHtml;
         displayedArtifactSrc = null;
@@ -3115,7 +3127,10 @@
       if (localStatePollInFlight) return;
       localStatePollInFlight = true;
       try {
-        const response = await fetch(`/state.json?t=${Date.now()}`, {cache: "no-store"});
+        const response = await ringsideSession.fetch(`/state.json?t=${Date.now()}`, {cache: "no-store"});
+        // The 250 ms tick shows it in the top bar.
+        signedOut = response.status === 401;
+        if (signedOut) return;
         if (!response.ok) {
           if (!IS_TAURI) {
             localStatePollFailed = true;

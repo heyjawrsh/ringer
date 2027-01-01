@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.request import urlopen
+from unittest import mock
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -19,6 +21,7 @@ from ringer import (  # noqa: E402
     EngineConfig,
     Manifest,
     PersistentHudServer,
+    RINGSIDE_TOKEN_HEADER,
     StateWriter,
     TaskRuntime,
     TaskSpec,
@@ -154,10 +157,14 @@ class ProjectNamespaceTests(unittest.TestCase):
         state = writer.flush()
         self.assertEqual(running_ringer_version(), state["ringer_version"])
 
+        home = mock.patch.dict(os.environ, {"RINGER_HOME": str(self.root / "ringer-home")})
+        home.start()
+        self.addCleanup(home.stop)
         server = PersistentHudServer(self.state_dir, preferred_port=0, open_viewer=False)
         port = server.start()
         self.addCleanup(server.stop)
-        with urlopen(f"http://127.0.0.1:{port}/api/runs", timeout=5) as response:
+        auth = {RINGSIDE_TOKEN_HEADER: server.access.token}
+        with urlopen(Request(f"http://127.0.0.1:{port}/api/runs", headers=auth), timeout=5) as response:
             payload = json.loads(response.read())
         self.assertEqual(running_ringer_version(), payload["server"]["ringer_version"])
 
