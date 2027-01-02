@@ -7,9 +7,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
-WRAPPER = Path(__file__).resolve().parents[1] / "engines" / "opencode-sandboxed.sh"
+import ringer  # noqa: E402
+
+WRAPPER = ROOT / "engines" / "opencode-sandboxed.sh"
 SECRET = "sign-in-secret"
 REFUSED = "Operation not permitted"
 NAMES = ("hud-token-8700", "ringside-open-8700.html")
@@ -74,6 +79,21 @@ class OpenCodeWrapperRingsideTests(unittest.TestCase):
     def test_sign_in_files_in_ringer_home_are_refused(self):
         self.assert_sign_in_files_refused(self.home)
 
+    def test_sign_in_files_are_refused_while_ringer_writes_them(self):
+        for name in NAMES:
+            # Stop Ringer's own writer before the rename, so the name is the real one.
+            with mock.patch.object(ringer.os, "replace"):
+                ringer.write_private_file(self.home / name, SECRET)
+        written = sorted(self.home.iterdir())
+        self.assertEqual(len(written), len(NAMES))
+        for path in written:
+            with self.subTest(name=path.name):
+                self.assertNotIn(path.name, NAMES)
+                self.assertEqual(path.read_text(), SECRET)
+                result = self.read(path)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(REFUSED, result.stderr)
+
     def test_sign_in_files_in_the_default_home_are_refused(self):
         for value in (None, "", " \t"):
             with self.subTest(RINGER_HOME=value):
@@ -113,7 +133,8 @@ class OpenCodeWrapperRingsideTests(unittest.TestCase):
     def test_everything_else_works_as_before(self):
         (self.home / "hud-token-8700").write_text(SECRET)
         readable = [self.home / name for name in
-                    ("runs/run.json", "xhud-token-8700", "hud-tokens", "task/hud-token-8700", "task/ringside-open-1.html")]
+                    ("runs/run.json", "xhud-token-8700", "hud-tokens", "task/hud-token-8700", "task/ringside-open-1.html",
+                     "task/.hud-token-8700.tmp", "..hud-token-8700", ".xhud-token-8700", ".hud-tokens")]
         for path in readable:
             path.parent.mkdir(exist_ok=True)
             path.write_text("plain")

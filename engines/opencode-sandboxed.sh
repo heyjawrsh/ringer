@@ -126,9 +126,10 @@ cat > "$PROFILE" <<'SBEOF'
   (literal "/dev/dtracehelper")
   (literal "/dev/tty"))
 ; Ringside's token and launch page sign any request, a pilot approval included.
+; The dot is for the temporary names Ringer writes them under.
 (deny file-read-data
   (regex (string-append "^" (regex-quote (param "RINGER_HOME"))
-    "/(hud-token|ringside-open)-[^/]*$")))
+    "/[.]?(hud-token|ringside-open)-[^/]*$")))
 SBEOF
 
 # Close each Ringside port. "localhost" misses ::ffff:127.0.0.1, which also reaches
