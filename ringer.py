@@ -11515,7 +11515,8 @@ class RingerRunner:
         self.foundation_patch_path = self.workdir_root / "foundation.patch"
         self.foundation_patch = b""
         self.foundation_paths: set[str] = set()
-        self.pilot_decision_path = self.workdir_root / "control" / "pilot.decision"
+        # Not in the workdir: a worker can write there and would settle its own review.
+        self.pilot_decision_path = config.state_dir / "pilot-decisions" / f"{self.run_id}.json"
 
     async def run(self) -> int:
         self.manifest.workdir.mkdir(parents=True, exist_ok=True)
@@ -11841,8 +11842,6 @@ class RingerRunner:
             asyncio.create_task(self._run_held_task(runtime, release))
             for runtime in held_runtimes
         ]
-        with contextlib.suppress(OSError):
-            remove_worker_file(self.pilot_decision_path, self.workdir_root)
         try:
             await self._run_task(pilot_runtime)
             held_count = len(held_runtimes)
@@ -11853,6 +11852,7 @@ class RingerRunner:
                 )
                 return False
 
+            self._remove_pilot_decision()
             with self.lock:
                 self.state_writer.pilot = {
                     "task": pilot_runtime.task.key,
@@ -11872,6 +11872,7 @@ class RingerRunner:
 
             while True:
                 decision, note = await self._wait_for_pilot_decision()
+                self._remove_pilot_decision()
                 if decision == "revise":
                     assert note is not None
                     with self.lock:
@@ -11889,8 +11890,6 @@ class RingerRunner:
                             "lane(s) were never started."
                         )
                         return False
-                    with contextlib.suppress(OSError):
-                        remove_worker_file(self.pilot_decision_path, self.workdir_root)
                     await self._run_task(
                         pilot_runtime,
                         revision_note=note,
@@ -11937,10 +11936,15 @@ class RingerRunner:
                     )
                 return False
         finally:
+            self._remove_pilot_decision()
             if not release.is_set():
                 for task in held_tasks:
                     task.cancel()
                 await asyncio.gather(*held_tasks, return_exceptions=True)
+
+    def _remove_pilot_decision(self) -> None:
+        with contextlib.suppress(OSError):
+            self.pilot_decision_path.unlink()
 
     async def _run_held_task(
         self,
@@ -11955,7 +11959,7 @@ class RingerRunner:
         refused = ""
         while True:
             try:
-                payload = json.loads(read_worker_file(self.pilot_decision_path, self.workdir_root))
+                payload = json.loads(self.pilot_decision_path.read_bytes())
             except (OSError, ValueError) as exc:
                 payload = None
                 if isinstance(exc, OSError) and not refused and os.path.lexists(self.pilot_decision_path):

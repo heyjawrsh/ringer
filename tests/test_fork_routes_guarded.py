@@ -394,17 +394,17 @@ class ForkLogTests(HostileWorkerCase):
                 self.assertIn("log refused (", said)
 
     def test_a_control_folder_swapped_for_a_link_approves_nothing(self) -> None:
-        runner, _ = self.runner(pilot_wait_s=1)
+        runner, _ = self.runner(pilot="task", pilot_wait_s=1)
         outside = self.root / "outside"
         outside.mkdir()
         (outside / "pilot.decision").write_text('{"decision": "approve"}')
-        runner.pilot_decision_path.parent.symlink_to(outside)
-        with self.assertRaises(OSError):
-            ringer.remove_worker_file(runner.pilot_decision_path, runner.workdir_root)
+        (self.root / "work" / "control").symlink_to(outside)
         said = io.StringIO()
-        with contextlib.redirect_stderr(said):
-            self.assertEqual(asyncio.run(runner._wait_for_pilot_decision()), ("timeout", None))
-        self.assertIn("pilot decision file was not read: refused", said.getvalue())
+        with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
+            self.assertEqual(asyncio.run(runner.run()), 1)
+        self.assertIn("Pilot review timed out", said.getvalue())
+        # Not even looked at, so there is nothing to refuse.
+        self.assertNotIn("pilot decision file was not read", said.getvalue())
         self.assertEqual((outside / "pilot.decision").read_text(), '{"decision": "approve"}')
 
     def test_run_report_and_foundation_patch_replace_what_was_planted(self) -> None:
@@ -428,15 +428,14 @@ class ForkLogTests(HostileWorkerCase):
 
     def test_links_planted_by_an_earlier_run_are_not_followed_when_the_next_one_starts(self) -> None:
         work = self.root / "work"
-        for name in ("foundation.patch", "control/pilot.decision", "logs/integration.log"):
+        for name in ("foundation.patch", "logs/integration.log"):
             self.plant("symlink", work / name)
         runner, runtime = self.runner(integration_check="echo ran")
         runtime.status = "pass"
         self.assertEqual(
-            [runner.foundation_patch_path, runner.pilot_decision_path, runner.integration_log_path],
-            [work / "foundation.patch", work / "control" / "pilot.decision", work / "logs" / "integration.log"])
+            [runner.foundation_patch_path, runner.integration_log_path],
+            [work / "foundation.patch", work / "logs" / "integration.log"])
         ringer.replace_worker_file(runner.foundation_patch_path, b"patch", runner.workdir_root)
-        ringer.remove_worker_file(runner.pilot_decision_path, runner.workdir_root)
         asyncio.run(runner._run_integration_check())
         self.assert_outside_untouched()
 
@@ -487,8 +486,11 @@ class ForkLogTests(HostileWorkerCase):
         with mock.patch.object(ringer.time, "monotonic", side_effect=iter(range(1, 10**6, 100))):
             for kind in KINDS:
                 with self.subTest(planted=kind):
-                    self.plant(kind, runner.pilot_decision_path)
-                    self.assertEqual(asyncio.run(runner._wait_for_pilot_decision()), ("timeout", None))
+                    self.plant(kind, self.root / "work" / "control" / "pilot.decision")
+                    said = io.StringIO()
+                    with contextlib.redirect_stderr(said):
+                        self.assertEqual(asyncio.run(runner._wait_for_pilot_decision()), ("timeout", None))
+                    self.assertEqual(said.getvalue(), "")
         decision = self.root / "swapped"
         decision.symlink_to(self.root / "work")
         run = self.root / "state" / "runs" / "r.json"
