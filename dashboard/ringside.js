@@ -392,10 +392,6 @@
   }
   const artifact = () =>
     state.artifacts.find((a) => a.name === state.artifactName);
-  const sanitize = (name) =>
-    String(name)
-      .replace(/[^A-Za-z0-9._-]+/g, "-")
-      .replace(/^[.-]+|[.-]+$/g, "") || "artifact";
   function artifactHref(a, version) {
     const path = String(version?.path || a.live_path || "").replace(/\\/g, "/");
     const index = path.lastIndexOf("/artifacts/");
@@ -404,11 +400,9 @@
     const pieces = relative.split("/").filter(Boolean);
     if (pieces.includes("..") || pieces.includes(".") || path.includes("\0"))
       return "";
-    if (version)
-      return pieces.length
-        ? "/artifacts/" + pieces.map(encodeURIComponent).join("/")
-        : "";
-    return `/artifacts/live/${encodeURIComponent(sanitize(a.name))}.html`;
+    return pieces.length
+      ? "/artifacts/" + pieces.map(encodeURIComponent).join("/")
+      : "";
   }
   function renderOutputs() {
     if (!artifact()) {
