@@ -47,7 +47,8 @@ resolve_subq_api_key() {
   fi
   # Absolute paths and builtins only: callers may hand this script a minimal PATH.
   local op_err reason="" line
-  op_err="$(/usr/bin/mktemp -t ringer-op-err)"
+  # GNU mktemp needs the X's; BSD mktemp keeps them and adds its own suffix.
+  op_err="$(/usr/bin/mktemp -t ringer-op-err.XXXXXX)"
   if ! SUBQ_API_KEY="$(op read "$SUBQ_OP_REF" 2>"$op_err")"; then
     # Relay op's own "[ERROR] ..." line ("authorization timeout" when 1Password is
     # locked) and nothing else, so stray stderr can never carry the secret out.
