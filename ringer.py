@@ -22,6 +22,7 @@ import shlex
 import signal
 import shutil
 import socket
+import socketserver
 import ssl
 import stat
 import subprocess
@@ -7244,6 +7245,12 @@ def hud_request_refusal(handler):
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
+    def server_bind(self) -> None:
+        # HTTPServer's version also asks DNS for the host's name. Nothing here uses it, and
+        # the answer can take over 30 seconds on a Mac, with the port bound but not serving.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 def stop_serving(httpd: ThreadingHTTPServer | None, thread: threading.Thread | None) -> None:
     """Stop a local server and release its port, also after a start interrupted before it served."""
@@ -7948,7 +7955,7 @@ class Dashboard:
         last_error: OSError | None = None
         for port in range(self.preferred_port, self.preferred_port + 50):
             try:
-                self.httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+                self.httpd = ReusableThreadingHTTPServer(("127.0.0.1", port), Handler)
             except OSError as exc:
                 last_error = exc
                 continue

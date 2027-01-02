@@ -333,7 +333,7 @@ class DashboardReopenTests(unittest.TestCase):
                 return mock.Mock(server_address=(address[0], 8787), RequestHandlerClass=handler)
 
             output = io.StringIO()
-            with mock.patch.object(ringer, "ThreadingHTTPServer", side_effect=transport), \
+            with mock.patch.object(ringer, "ReusableThreadingHTTPServer", side_effect=transport), \
                     contextlib.redirect_stdout(output):
                 dashboard.start()
             dashboard.stop()
@@ -595,6 +595,23 @@ class StopAfterAFailedStartTests(unittest.TestCase):
                 self.assertEqual(stopped, [True], "stop() hung or raised")
                 with socket.socket() as probe:
                     probe.bind(("127.0.0.1", server.port))
+
+
+class StartWithoutDnsTests(unittest.TestCase):
+    def test_neither_server_asks_dns_for_its_own_name(self):
+        # On a Mac that lookup can take over 30 seconds, and the server does not answer until it ends.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        isolate_home(self, root)
+        for server in (ringer.PersistentHudServer(root, preferred_port=0, open_viewer=False),
+                       ringer.Dashboard(root / "runs" / "run.json", preferred_port=0, open_viewer=False)):
+            with self.subTest(server=type(server).__name__):
+                with mock.patch.object(socket, "getfqdn", return_value="localhost") as getfqdn, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    server.start()
+                    server.stop()
+                getfqdn.assert_not_called()
 
 
 class TerminalOutput(io.StringIO):
