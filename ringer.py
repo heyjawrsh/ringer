@@ -12269,7 +12269,10 @@ class RingerRunner:
                         skip_retry = attempt == 1 and self._should_skip_retry(runtime, verify, verdict)
                         if not skip_retry:
                             failure_context = build_failure_context(
-                                runtime.log_path, verify.raw_output_excerpt, worker.output_span
+                                runtime.log_path,
+                                verify.raw_output_excerpt,
+                                worker.output_span,
+                                runtime.task.timeout_s if worker.timed_out else None,
                             )
                             current_spec = build_retry_spec(runtime.task.spec, failure_context)
                             continue
@@ -14376,13 +14379,16 @@ def build_failure_context(
     log_path: Path,
     raw_check_output: str,
     output_span: tuple[os.stat_result, os.stat_result] | None,
+    timed_out_after_s: int | None = None,
 ) -> str:
-    check_output = raw_check_output.strip("\n")
+    head = raw_check_output.strip("\n")
+    if timed_out_after_s is not None:
+        head = f"[ringer.py] worker timed out after {timed_out_after_s}s\n{head}".rstrip("\n")
     worker_tail = worker_output_tail(log_path, output_span).rstrip()
-    if check_output:
-        room = 6000 - len(check_output) - 1
+    if head:
+        room = 6000 - len(head) - 1
         worker_tail = worker_tail[max(0, len(worker_tail) - room):]
-    return "\n".join(part for part in (check_output, worker_tail) if part)
+    return "\n".join(part for part in (head, worker_tail) if part)
 
 
 def build_retry_spec(original_spec: str, failure_context: str) -> str:
