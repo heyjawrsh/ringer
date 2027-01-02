@@ -381,6 +381,38 @@ const data = {
   await settle();
   assert.equal(native.el("compact-panel").hidden, true);
   assert.ok(native.calls.some((c) => Array.isArray(c) && c[0] === 1440));
+  // The live preview asks for the stored live_path, in a project folder or not.
+  const stored = {
+    "site-0a1b2c3d4e5f:Build pages": "live/site-0a1b2c3d4e5f/Build-pages.html",
+    "Flat run": "live/Flat-run.html",
+  };
+  const outputs = environment({
+    "/api/runs": { runs: [] },
+    "/api/library": {
+      artifacts: Object.fromEntries(
+        Object.entries(stored).map(([name, file]) => [
+          name,
+          { state: "live", live_path: `/tmp/artifacts/${file}`, versions: [] },
+        ]),
+      ),
+    },
+    ...Object.fromEntries(
+      Object.values(stored).map((file) => [`/artifacts/${file}`, `page ${file}`]),
+    ),
+  });
+  await settle();
+  for (const [name, file] of Object.entries(stored)) {
+    outputs.click({ output: name });
+    await settle();
+    assert.match(
+      outputs.el("frame-wrap").children?.[0].srcdoc || "no preview",
+      new RegExp(`page ${file}$`),
+    );
+  }
+  assert.deepEqual(
+    [...new Set(outputs.calls.filter((c) => c.startsWith("/artifacts/")))].sort(),
+    Object.values(stored).map((file) => `/artifacts/${file}`).sort(),
+  );
   const empty = environment({
     "/api/runs": { runs: [] },
     "/api/library": { artifacts: {} },
