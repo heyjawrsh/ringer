@@ -63,7 +63,9 @@ function environment(payload, native = false, auth = {}) {
     replaceChildren(...children) {
       this.children = children;
     }
-    focus() {}
+    focus() {
+      document.activeElement = this;
+    }
     showModal() {
       this.open = true;
     }
@@ -129,7 +131,12 @@ function environment(payload, native = false, auth = {}) {
     fetch: async (url, options = {}) => {
       calls.push(url);
       const headers = options.headers || {};
-      requests.push({ url: String(url), headers, method: options.method || "GET" });
+      requests.push({
+        url: String(url),
+        headers,
+        method: options.method || "GET",
+        body: options.body,
+      });
       const resource = String(url).replace(/^http:\/\/127\.0\.0\.1:9876/, "");
       if (resource === "/api/session") {
         const ok = JSON.parse(options.body).code === "good-code";
@@ -139,6 +146,8 @@ function environment(payload, native = false, auth = {}) {
         return { ok: false, status: 401, json: async () => ({}) };
       const value = await payload[resource];
       if (value instanceof Error) throw value;
+      if (value?.refused)
+        return { ok: false, status: value.refused, json: async () => value };
       return {
         ok: value !== undefined,
         status: value === undefined ? 404 : 200,
@@ -157,6 +166,7 @@ function environment(payload, native = false, auth = {}) {
   for (const source of sources)
     vm.runInContext(source, context, { timeout: 1000 });
   return {
+    document,
     el,
     timers,
     calls,
@@ -502,6 +512,268 @@ const data = {
   assert.equal(worker.appends, 1);
   assert.equal(worker.scrollTop, 885);
 
+  // A paused pilot run: counted, named, and decided from the page.
+  const since = new Date(Date.now() - 252_500).toISOString();
+  const pausedRun = {
+    run_id: "pages-1",
+    run_name: "Landing pages",
+    state: "live",
+    started_at: now,
+    tasks: [
+      { key: "hero", status: "pass", verdict: "PASS" },
+      { key: "footer", status: "pending" },
+    ],
+    pilot: {
+      task: "hero",
+      status: "awaiting",
+      since,
+      wait_s: 1800,
+      revisions: 1,
+      last_note: "Use the <b>dark</b> hero",
+    },
+  };
+  const withPilot = (pilot, extra = {}) => ({
+    ...pausedRun,
+    ...extra,
+    pilot: { ...pausedRun.pilot, ...pilot },
+  });
+  const decisionURL = "/api/pilot/decision";
+  const openPilot = async (shownRun, answer = {}) => {
+    const served = {
+      "/api/runs": { runs: [shownRun] },
+      "/api/library": { artifacts: {} },
+      [decisionURL]: answer,
+    };
+    const page = environment(served, false, { accept: "tok", hash: "#launch=good-code" });
+    await settle();
+    return {
+      ...page,
+      served,
+      show: async (next) => {
+        served["/api/runs"] = { runs: [next] };
+        page.timers.find((t) => t.ms === 250).fn();
+        await settle();
+      },
+      sent: () => page.requests.filter((q) => q.url === decisionURL),
+    };
+  };
+  const waiting = await openPilot(pausedRun);
+  // U1: every count and state says a person is needed.
+  assert.match(waiting.el("run-summary").innerHTML, />1 needs attention</);
+  assert.match(waiting.el("run-meta").textContent, /Waiting for review/);
+  assert.doesNotMatch(waiting.el("run-meta").textContent, /In progress/);
+  assert.match(waiting.el("run-picker").innerHTML, /1 \/ 2 passed · waiting for review/);
+  for (const id of ["run-picker", "running-now", "compact-runs"])
+    assert.match(waiting.el(id).innerHTML, /ringside-attention\.svg/, id);
+  assert.match(waiting.el("compact-attention").textContent, /^1 task needs attention$/);
+  assert.match(waiting.el("compact-runs").innerHTML, /waiting for review/);
+  // U2: the facts, from the run's own state.
+  assert.equal(waiting.el("pilot-review").hidden, false);
+  assert.equal(waiting.el("pilot-task").innerHTML, "hero");
+  assert.match(
+    waiting.el("pilot-facts").innerHTML,
+    /^Pilot · waiting 4m 1[2-4]s · 25m 4[5-7]s left · 1 revision$/,
+  );
+  assert.equal(waiting.el("pilot-last-note").hidden, false);
+  assert.equal(
+    waiting.el("pilot-last-note").innerHTML,
+    "Last note: Use the &lt;b&gt;dark&lt;/b&gt; hero",
+  );
+  assert.match(waiting.el("pilot-cli").innerHTML, /^\.\/ringer\.py approve pages-1 /);
+  // U4: no block unless a person is needed, and an ended pilot says how it ended.
+  for (const [label, other, status] of [
+    ["approved", withPilot({ status: "approved" }), "In progress"],
+    ["rejected", withPilot({ status: "rejected" }, { state: "finished" }), "Pilot rejected"],
+    ["timeout", withPilot({ status: "timeout" }, { state: "finished" }), "Pilot review timed out"],
+    ["revision-limit", withPilot({ status: "revision-limit" }, { state: "finished" }), "Pilot revision limit reached"],
+    ["dead orchestrator", withPilot({}, { state: "died" }), "Stopped"],
+    ["being redone", withPilot({}, { tasks: [{ key: "hero", status: "running" }] }), "In progress"],
+    ["no pilot", { ...pausedRun, pilot: undefined }, "In progress"],
+  ]) {
+    await waiting.show(other);
+    assert.equal(waiting.el("pilot-review").hidden, true, label);
+    assert.ok(waiting.el("run-meta").textContent.includes(` · ${status} · `), label);
+  }
+  await waiting.show(withPilot({ last_note: "", revisions: 0 }));
+  assert.equal(waiting.el("pilot-review").hidden, false);
+  assert.equal(waiting.el("pilot-last-note").hidden, true);
+
+  // U3: each action sends its body once, signed, with the controls off until it answers.
+  for (const [choice, body] of [
+    ["approve", { run_id: "pages-1", decision: "approve" }],
+    ["reject", { run_id: "pages-1", decision: "reject" }],
+    ["revise", { run_id: "pages-1", decision: "revise", note: "Darker hero" }],
+  ]) {
+    let answer;
+    const page = await openPilot(pausedRun, new Promise((resolve) => (answer = resolve)));
+    assert.equal(page.el("pilot-controls").disabled, false);
+    if (choice === "revise") {
+      page.click({ pilot: choice });
+      await settle();
+      assert.equal(page.sent().length, 0, "sent back without a note");
+      assert.match(page.el("pilot-status").innerHTML, /Add a note/);
+      page.input("pilot-note", " Darker hero ");
+    }
+    page.click({ pilot: choice });
+    page.click({ pilot: choice });
+    await settle();
+    assert.equal(page.el("pilot-controls").disabled, true, `${choice} in flight`);
+    assert.equal(page.el("pilot-status").hidden, true);
+    assert.equal(page.sent().length, 1);
+    assert.equal(page.sent()[0].method, "POST");
+    assert.equal(page.sent()[0].headers["X-Ringside-Token"], "tok");
+    assert.deepEqual(JSON.parse(page.sent()[0].body), body);
+    answer({});
+    await settle();
+    assert.equal(page.el("pilot-status").innerHTML, "Decision recorded.");
+    assert.equal(page.el("pilot-controls").disabled, true);
+    await page.show(withPilot({ status: "approved" }));
+    assert.equal(page.el("pilot-review").hidden, true);
+    // A sent-back pilot that waits again starts clean.
+    await page.show(withPilot({ since: now, revisions: 2 }));
+    assert.equal(page.el("pilot-controls").disabled, false);
+    assert.equal(page.el("pilot-status").hidden, true);
+    assert.equal(page.el("pilot-note").value, "");
+  }
+  const refused = await openPilot(pausedRun, {
+    refused: 409,
+    error: "run pages-1's orchestrator exited",
+  });
+  refused.click({ pilot: "approve" });
+  await settle();
+  assert.equal(refused.el("pilot-status").hidden, false);
+  assert.equal(refused.el("pilot-status").className, "error");
+  assert.equal(refused.el("pilot-status").innerHTML, "run pages-1's orchestrator exited");
+  assert.equal(refused.el("pilot-controls").disabled, false);
+  refused.served[decisionURL] = {};
+  refused.click({ pilot: "approve" });
+  await settle();
+  assert.equal(refused.sent().length, 2);
+  assert.equal(refused.el("pilot-status").innerHTML, "Decision recorded.");
+
+  // The message and the note belong to one run and one pause.
+  const first = { ...pausedRun, run_id: "a", run_name: "First" };
+  const second = { ...pausedRun, run_id: "b", run_name: "Second" };
+  const pair = await openPilot(first);
+  const serve = async (...runs) => {
+    pair.served["/api/runs"] = { runs };
+    pair.timers.find((t) => t.ms === 250).fn();
+    await settle();
+  };
+  const message = () =>
+    pair.el("pilot-status").hidden ? "" : pair.el("pilot-status").innerHTML;
+  const missing = "Add a note to send it back.";
+  // No run is chosen: runs that start together swap places in the server's answer on every write.
+  await serve(first, second);
+  const target = pair.el("run-name").textContent;
+  pair.click({ pilot: "revise" });
+  // At once: nothing is awaited between the click and these checks.
+  assert.equal(message(), missing);
+  assert.equal(pair.document.activeElement, pair.el("pilot-note"));
+  for (const order of [[second, first], [first, second]]) {
+    await serve(...order);
+    assert.equal(pair.el("run-name").textContent, target, "another run took its place");
+    assert.equal(message(), missing);
+    assert.match(pair.el("run-picker").innerHTML, /First[\s\S]*Second/);
+  }
+  // A newer run does not take the block's place either.
+  const newer = { ...second, run_id: "c", started_at: new Date(Date.now() + 5000).toISOString() };
+  await serve(newer, first, second);
+  assert.equal(pair.el("run-name").textContent, target);
+  // Another run's block is clean, and so is this one on return.
+  for (const id of ["b", "a", "b", "a"]) {
+    pair.click({ run: id });
+    assert.equal(message(), "", `message carried to ${id}`);
+    assert.equal(pair.el("pilot-note").value, "", `note carried to ${id}`);
+    pair.click({ pilot: "revise" });
+    assert.equal(message(), missing);
+    pair.input("pilot-note", `for ${id}`);
+    pair.el("pilot-note").value = `for ${id}`;
+  }
+  // The block hides for a redo; the same pause or a new one then starts clean.
+  for (const again of [first, { ...first, pilot: { ...first.pilot, since: now } }]) {
+    pair.input("pilot-note", "");
+    pair.click({ pilot: "revise" });
+    assert.equal(message(), missing);
+    pair.input("pilot-note", "Darker");
+    pair.el("pilot-note").value = "Darker";
+    await serve({ ...first, tasks: [{ key: "hero", status: "running" }] });
+    assert.equal(pair.el("pilot-review").hidden, true);
+    await serve(again);
+    assert.equal(pair.el("pilot-review").hidden, false);
+    assert.equal(message(), "", "message carried across a redo");
+    assert.equal(pair.el("pilot-note").value, "", "note carried across a redo");
+    pair.click({ pilot: "revise" });
+    assert.equal(pair.sent().length, 0, "sent an old note");
+  }
+
+  // U5: three labelled buttons and a labelled field, all inside the fieldset that disables them.
+  const [html, css] = ["ringside.html", "ringside.css"].map((name) =>
+    fs.readFileSync(path.join(__dirname, "../dashboard", name), "utf8"),
+  );
+  const block = html.match(/<section\s+id="pilot-review"[\s\S]*?<\/section>/)[0];
+  const controls = block.match(/<fieldset id="pilot-controls"[\s\S]*?<\/fieldset>/)[0];
+  const text = (markup) =>
+    markup.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  const buttons = [
+    ...controls.matchAll(/<button\s+data-pilot="(\w+)"[^>]*>([\s\S]*?)<\/button/g),
+  ].map((m) => [m[1], text(m[2])]);
+  assert.deepEqual(buttons, [
+    ["approve", "Approve"],
+    ["reject", "Reject"],
+    ["revise", "Send back"],
+  ]);
+  assert.match(controls, /<label for="pilot-note">Note<\/label/);
+  assert.match(controls, /<input id="pilot-note"/);
+  // Contrast from the tokens the rules name, never from a rendered style.
+  const tokens = Object.fromEntries(
+    [...css.matchAll(/--(\w+):\s*(#[0-9a-f]{6});/g)].map((m) => [m[1], m[2]]),
+  );
+  const token = (selector, property) => {
+    const values = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter((m) => m[1].split(",").some((one) => one.trim() === selector))
+      .map((m) => m[2].match(new RegExp(`(?:^|[;\\s])${property}:\\s*var\\(--(\\w+)\\)`))?.[1])
+      .filter(Boolean);
+    assert.ok(tokens[values.at(-1)], `${selector} names no ${property} token`);
+    return tokens[values.at(-1)];
+  };
+  const luminance = (hex) => {
+    const [red, green, blue] = [1, 3, 5].map((i) => {
+      const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  };
+  const contrasts = [
+    ["task and label", ":root", ".panel"],
+    ["facts", ".meta", ".panel"],
+    ["approve", ".primary", ".primary"],
+    ["reject and send back", "button", "button"],
+    ["note", "input", "input"],
+    ["recorded", ".pass", ".panel"],
+    ["error", ".error", ".panel"],
+    ["command line", ".pilot-cli", ".panel"],
+  ].map(([name, ink, ground]) => {
+    const [light, dark] = [
+      luminance(token(ink, "color")),
+      luminance(token(ground, "background")),
+    ].sort((a, b) => b - a);
+    const ratio = (light + 0.05) / (dark + 0.05);
+    assert.ok(ratio >= 4.5, `${name}: ${ratio.toFixed(2)}`);
+    return ratio;
+  });
+  assert.equal(contrasts.length, 8);
+
+  // U7: everything shown except the notes and the command line.
+  await waiting.show(pausedRun);
+  const shown = [
+    waiting.el("pilot-task").innerHTML,
+    waiting.el("pilot-facts").innerHTML,
+    text(block),
+  ].join(" ");
+  assert.match(shown, /hero .*Approve Reject Note Send back$/);
+  assert.ok(shown.length < 120, `${shown.length} characters: ${shown}`);
+
   // The per-run page (`--browser`) has its own runs poll.
   const legacy = fs.readFileSync(
     path.join(__dirname, "../dashboard/dashboard.html"),
@@ -529,7 +801,7 @@ const data = {
   legacyPoll();
   assert.equal(answers.length, 2);
   console.log(
-    "PASS: retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states, sign-in, signed out, native token re-read, 250 ms polling without pile-up",
+    "PASS: retry evidence, escaping, task search, raw logs, model filtering, dead workers, saved versions, reconnect, native compact/expand, empty states, sign-in, signed out, native token re-read, 250 ms polling without pile-up, pilot review",
   );
 })().catch((error) => {
   console.error(error);

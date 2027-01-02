@@ -58,6 +58,9 @@
     pending: new Set(),
     hudRunsAvailable: false,
     nativeRuns: null,
+    pilotRun: null,
+    pilotKey: "",
+    pilotDecisions: new Map(),
   };
   const duration = (seconds) => {
     const s = Math.max(0, Math.floor(num(seconds)));
@@ -103,9 +106,23 @@
           fail: "Failed",
           waiting: "Waiting",
         }[kind(task, run)];
+  // The pilot stays "awaiting" while a sent-back task is being redone, when nobody is needed.
+  const paused = (run) =>
+    run.state === "live" &&
+    run.pilot?.status === "awaiting" &&
+    !run.tasks.some(
+      (t, i) =>
+        keyOf(t, i) === run.pilot.task &&
+        ["working", "retry"].includes(kind(t, run)),
+    );
+  const pilotEnded = {
+    rejected: "Pilot rejected",
+    timeout: "Pilot review timed out",
+    "revision-limit": "Pilot revision limit reached",
+  };
   const attention = (run) =>
     Math.max(
-      run.state === "died" ? 1 : 0,
+      run.state === "died" || paused(run) ? 1 : 0,
       run.tasks.filter((t) => ["fail", "retry"].includes(kind(t, run))).length,
     );
   const passed = (run) =>
@@ -117,13 +134,16 @@
   const dot = (cls) =>
     `<img class="dot" src="/assets/ringside-${cls === "retry" ? "attention" : cls === "working" ? "live" : "mark"}.svg" alt="">`;
   const runStatus = (run) =>
-    run.state === "died"
+    pilotEnded[run.pilot?.status] ||
+    (run.state === "died"
       ? "Stopped"
-      : run.state === "live"
-        ? "In progress"
-        : attention(run)
-          ? "Needs attention"
-          : "Completed";
+      : paused(run)
+        ? "Waiting for review"
+        : run.state === "live"
+          ? "In progress"
+          : attention(run)
+            ? "Needs attention"
+            : "Completed");
   function replace(el, html) {
     // Compare the source: innerHTML reads back normalized (&quot;, disabled=""),
     // which would redraw unchanged content on every poll.
@@ -157,7 +177,9 @@
         (a, b) =>
           (a.state === "live" ? 0 : 1) - (b.state === "live" ? 0 : 1) ||
           (num(b.mtime) * 1000 || Date.parse(b.started_at) || 0) -
-            (num(a.mtime) * 1000 || Date.parse(a.started_at) || 0),
+            (num(a.mtime) * 1000 || Date.parse(a.started_at) || 0) ||
+          // The server's order changes on every write; equal start times must not.
+          a.run_id.localeCompare(b.run_id),
       );
   }
   const matches = (run, search) =>
@@ -184,7 +206,7 @@
       visibleTasks(run).find((t) => ["retry", "fail"].includes(kind(t, run))) ||
       visibleTasks(run)[0]);
   const runStats = (run) =>
-    `${passed(run)} / ${run.tasks.length} passed${run.state === "died" ? " · stopped" : ` · ${run.tasks.filter((t) => ["working", "retry"].includes(kind(t, run))).length} working`}`;
+    `${passed(run)} / ${run.tasks.length} passed${run.state === "died" ? " · stopped" : paused(run) ? " · waiting for review" : ` · ${run.tasks.filter((t) => ["working", "retry"].includes(kind(t, run))).length} working`}`;
   function runButton(run, compact = false) {
     const cls = attention(run)
       ? "retry"
@@ -254,6 +276,7 @@
     $("updated").textContent = state.updated
       ? `Updated ${age(state.updated)}`
       : "";
+    renderPilot(run);
     if (!run) {
       replace(
         $("task-table"),
@@ -293,6 +316,83 @@
         .join("") || '<p class="empty">Waiting for your next run.</p>',
     );
     if (state.view === "logs") renderLogCheck();
+  }
+  // One entry per pause: a sent-back pilot waits again with a new "since".
+  function pilotDecision(run) {
+    const key = `${run.run_id}|${run.pilot.since}`;
+    if (!state.pilotDecisions.has(key))
+      state.pilotDecisions.set(key, { key, note: "", error: "" });
+    return state.pilotDecisions.get(key);
+  }
+  function renderPilot(run) {
+    state.pilotRun = run && paused(run) ? run : null;
+    $("pilot-review").hidden = !state.pilotRun;
+    const decision = state.pilotRun && pilotDecision(run),
+      key = decision?.key || "";
+    if (state.pilotKey !== key) {
+      // The note and message belong to the pause they were made in.
+      const left = state.pilotDecisions.get(state.pilotKey);
+      if (left) left.note = left.error = "";
+      state.pilotKey = key;
+      $("pilot-note").value = "";
+    }
+    if (!state.pilotRun) return;
+    // Keep an unchosen run selected, so no other run takes its place under the buttons.
+    if (!state.runs.some((r) => r.run_id === state.runId))
+      state.runId = run.run_id;
+    const { task, since, wait_s, revisions, last_note } = run.pilot,
+      waited = (Date.now() - Date.parse(since)) / 1000,
+      status = decision.error || (decision.done ? "Decision recorded." : "");
+    replace($("pilot-task"), esc(task));
+    replace(
+      $("pilot-facts"),
+      `Pilot · waiting ${duration(waited)} · ${duration(num(wait_s) - waited)} left · ${num(revisions)} ${num(revisions) === 1 ? "revision" : "revisions"}`,
+    );
+    $("pilot-last-note").hidden = !last_note;
+    replace($("pilot-last-note"), `Last note: ${esc(last_note)}`);
+    $("pilot-controls").disabled = Boolean(decision.busy || decision.done);
+    $("pilot-status").hidden = !status;
+    $("pilot-status").className = decision.error ? "error" : "pass";
+    replace($("pilot-status"), esc(status));
+    replace(
+      $("pilot-cli"),
+      `./ringer.py approve ${esc(run.run_id)} (or reject, or revise --note "…")`,
+    );
+  }
+  async function decidePilot(choice) {
+    const run = state.pilotRun,
+      decision = run && pilotDecision(run);
+    if (!run || decision.busy || decision.done) return;
+    const note = decision.note.trim();
+    if (choice === "revise" && !note) {
+      decision.error = "Add a note to send it back.";
+      renderPilot(run);
+      $("pilot-note").focus();
+      return;
+    }
+    decision.busy = true;
+    decision.error = "";
+    renderPilot(run);
+    try {
+      const base = bridge ? await bridge.serverURL : "";
+      const response = await session.fetch(`${base}/api/pilot/decision`, {
+        method: "POST",
+        body: JSON.stringify({
+          run_id: run.run_id,
+          decision: choice,
+          ...(choice === "revise" ? { note } : {}),
+        }),
+      });
+      if (!response.ok) {
+        const { error } = await response.json().catch(() => ({}));
+        throw error ? new Error(error) : failure(response);
+      }
+      decision.done = true;
+    } catch (error) {
+      decision.error = error.message;
+    }
+    decision.busy = false;
+    renderRuns();
   }
   function checkHTML(task) {
     const failed =
@@ -794,6 +894,7 @@
       storage("ringside-output", state.artifactName);
       renderOutputs();
     }
+    if (button.dataset.pilot) decidePilot(button.dataset.pilot);
     if (button.dataset.action === "logs") {
       const r = selectedRun(),
         t = selectedTask(r);
@@ -825,6 +926,12 @@
   $("search").addEventListener("input", (e) => {
     state.search = e.target.value.trim().toLowerCase();
     renderRuns();
+  });
+  $("pilot-note").addEventListener("input", (e) => {
+    if (!state.pilotRun) return;
+    pilotDecision(state.pilotRun).note = e.target.value;
+    // Keep this run selected if a newer one starts while the note is being written.
+    state.runId = state.pilotRun.run_id;
   });
   $("output-search").addEventListener("input", (e) => {
     state.outputSearch = e.target.value.trim().toLowerCase();
