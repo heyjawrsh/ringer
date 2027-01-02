@@ -82,6 +82,19 @@ class FailureContextTests(unittest.TestCase):
                 expected = f"{check}\n{tail[-room:]}" if room else check
                 self.assertEqual(expected, self.context(tail, check))
 
+    def test_timeout_line_comes_first_and_is_never_cut(self) -> None:
+        line = "[ringer.py] worker timed out after 5s"
+        for check, output, expected in (
+            ("", "", line),
+            ("FAIL: no\n", "", f"{line}\nFAIL: no"),
+            ("", "one\n", f"{line}\none"),
+            ("FAIL: no\n", "one\n", f"{line}\nFAIL: no\none"),
+            ("c" * 3990, "w" * 5900, f"{line}\n{'c' * 3990}\n" + "w" * (6000 - len(line) - 3990 - 2)),
+            ("c" * 6000, "one\n", f"{line}\n{'c' * 6000}"),
+        ):
+            with self.subTest(check_chars=len(check), output_chars=len(output)):
+                self.assertEqual(expected, build_failure_context(self.log, check, self.attempt(output), 5))
+
     def test_log_that_is_a_link_or_another_file_is_not_quoted(self) -> None:
         span = self.attempt("one\n")
         other = self.log.with_name("other")
@@ -101,9 +114,9 @@ class RealRunTests(unittest.TestCase):
 
     def run_task(
         self, worker: str, check: str, *, spec: str = "Write a.txt.", max_attempts: int = 2,
-        timeout_s: int = 30, engine: str = "", config: str = "",
+        timeout_s: int = 30, engine: str = "", config: str = "", check_exit: int = 1,
     ) -> tuple[list[str], str]:
-        """Return the prompts of a task whose check always fails, and its worker log."""
+        """Return the prompts of a task whose check always ends the same way, and its worker log."""
         temp = tempfile.TemporaryDirectory(prefix="ringer-retry-text-")
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
@@ -131,7 +144,7 @@ class RealRunTests(unittest.TestCase):
         )
         task = {
             "key": "t1", "engine": "fake", "spec": spec, "max_attempts": max_attempts,
-            "timeout_s": timeout_s, "check": f"cat '{root / 'check.txt'}'; exit 1",
+            "timeout_s": timeout_s, "check": f"cat '{root / 'check.txt'}'; exit {check_exit}",
         }
         (root / "manifest.json").write_text(
             json.dumps({"run_name": "retry-text", "workdir": str(root / "work"), "tasks": [task]}),
@@ -149,7 +162,7 @@ class RealRunTests(unittest.TestCase):
              "--config", str(root / "config.toml"), "--no-dashboard", "--identity", "retry-text-test"],
             cwd=root, env=env, text=True, capture_output=True, timeout=120,
         )
-        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertEqual(check_exit, proc.returncode, proc.stdout + proc.stderr)
         prompts = [(root / "prompts" / str(n)).read_bytes().decode() for n in range(1, max_attempts + 1)]
         self.assertEqual(max_attempts, len(list((root / "prompts").iterdir())))
         self.assertEqual(spec, prompts[0])
@@ -198,9 +211,9 @@ class RealRunTests(unittest.TestCase):
             [self.retry(f"FAIL: a.txt is missing\nsaid in {n}") for n in (1, 2)], prompts[1:]
         )
 
-    def test_timed_out_attempt_leaves_out_every_line_ringer_wrote(self) -> None:
+    def test_timed_out_attempt_adds_only_the_timeout_line(self) -> None:
         prompts, log = self.run_task(
-            "print('reported model: other', flush=True)\nif attempt == 1: time.sleep(60)\n",
+            "print('reported model: other\\nhalf done', flush=True)\nif attempt == 1: time.sleep(60)\n",
             "FAIL: a.txt is missing\n",
             timeout_s=5,
             engine="model_default = \"expected\"\nmodel_report_regex = 'reported model: (\\S+)'\n",
@@ -209,7 +222,26 @@ class RealRunTests(unittest.TestCase):
         for line in ("steering: ", "attempt 1 started ", "engine: ", "command: ", "worker timed out ",
                      "attempt 1 exited ", "identity: "):
             self.assertIn(f"[ringer.py] {line}", log)
-        self.assertEqual(self.retry("FAIL: a.txt is missing\nreported model: other"), prompts[1])
+        self.assertEqual(
+            self.retry("[ringer.py] worker timed out after 5s\nFAIL: a.txt is missing\n"
+                       "reported model: other\nhalf done"),
+            prompts[1],
+        )
+
+    def test_silent_timed_out_worker_with_a_silent_check(self) -> None:
+        prompts, log = self.run_task("if attempt == 1: time.sleep(60)\n", "", timeout_s=5, check_exit=0)
+        self.assertIn("\n[ringer.py] worker timed out after 5s\n", log)
+        self.assertEqual(self.retry("[ringer.py] worker timed out after 5s"), prompts[1])
+
+    def test_attempt_that_did_not_time_out_has_no_timeout_line(self) -> None:
+        prompts, _ = self.run_task(
+            "if attempt == 1: time.sleep(60)\n", "FAIL: a.txt is missing\n", timeout_s=5, max_attempts=3
+        )
+        self.assertEqual(
+            [self.retry("[ringer.py] worker timed out after 5s\nFAIL: a.txt is missing"),
+             self.retry("FAIL: a.txt is missing")],
+            prompts[1:],
+        )
 
 
 if __name__ == "__main__":
