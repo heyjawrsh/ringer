@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from ringer import EngineConfig, build_worker_command  # noqa: E402
+from ringer import WORKER_ROLE_NOTE, EngineConfig, build_worker_command  # noqa: E402
 
 # The backslashes catch a fill that reads the value as a regex replacement.
 SPEC = (
@@ -128,7 +128,8 @@ class RealRunTests(unittest.TestCase):
             )
             self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
             self.assertEqual(
-                [b"--model", b"sonnet", os.fsencode(f"--dir={workdir / 't1'}"), SPEC.encode()],
+                [b"--model", b"sonnet", os.fsencode(f"--dir={workdir / 't1'}"),
+                 f"{WORKER_ROLE_NOTE}\n\n{SPEC}".encode()],
                 (root / "argv").read_bytes().split(b"\0"),
             )
 

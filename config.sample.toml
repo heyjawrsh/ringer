@@ -38,6 +38,12 @@ reuse_open_tab = true
 # For one command, pass --no-self-update. To disable automatic checks in an
 # environment or service, set RINGER_NO_SELF_UPDATE=1.
 
+# [worker]
+# Ringer starts every worker's prompt with a short note: you are the worker for
+# this one task, nobody is there to answer questions, leave orchestrator
+# playbooks unloaded. Set role_note = false to send the spec without it.
+# role_note = true
+
 # Optional model steering. The directory must contain profiles/ with one
 # Markdown profile per model. Ringer creates observations/ringer/ beneath this
 # directory automatically as attempts finish.

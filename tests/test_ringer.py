@@ -67,6 +67,10 @@ class RingerCliTests(unittest.TestCase):
             'backend = "jsonl"',
             f'jsonl_path = "{self.jsonl_path}"',
             "",
+            # These specs are code the engine runs, so the worker role note stays off.
+            "[worker]",
+            "role_note = false",
+            "",
         ]
         for name, args_template in engines.items():
             lines.extend(

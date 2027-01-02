@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from ringer import build_failure_context  # noqa: E402
+from ringer import WORKER_ROLE_NOTE, build_failure_context  # noqa: E402
 
 HEADER = (
     "\n[ringer.py] attempt {n} started 2027-01-01T00:00:00+00:00\n"
@@ -165,13 +165,13 @@ class RealRunTests(unittest.TestCase):
         self.assertEqual(check_exit, proc.returncode, proc.stdout + proc.stderr)
         prompts = [(root / "prompts" / str(n)).read_bytes().decode() for n in range(1, max_attempts + 1)]
         self.assertEqual(max_attempts, len(list((root / "prompts").iterdir())))
-        self.assertEqual(spec, prompts[0])
+        self.assertEqual(f"{WORKER_ROLE_NOTE}\n\n{spec}", prompts[0])
         state_path, = (root / "state" / "runs").glob("*.json")
         task_state, = json.loads(state_path.read_text(encoding="utf-8"))["tasks"]
         return prompts, Path(task_state["log_path"]).read_text(encoding="utf-8")
 
     def retry(self, context: str, spec: str = "Write a.txt.") -> str:
-        return f"{spec}\n\nPrevious attempt failed: {context}. Fix it."
+        return f"{WORKER_ROLE_NOTE}\n\n{spec}\n\nPrevious attempt failed: {context}. Fix it."
 
     def test_silent_worker(self) -> None:
         prompts, _ = self.run_task("", "FAIL: a.txt is missing\n")
