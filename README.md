@@ -491,6 +491,8 @@ args_template = ["-p", "--allowedTools", "Bash", "{spec}"]
 
 Each worker process runs with cwd set to `workdir/<task.key>/`. Use absolute paths in `spec` when workers need shared inputs outside their task directory.
 
+Ringer starts every worker's prompt with a short role note, ahead of any steering block and the spec. It tells the worker that it has this one task, that nobody will answer questions, and to leave orchestrator playbooks unloaded. Set `role_note = false` under `[worker]` in the config to turn it off. Workers also run with `RINGER_WORKER=1` in their environment, which keeps the nudge hook quiet inside them.
+
 ## Ringside — mission control
 
 ![Ringside in the browser: a run's live results page with per-worker status and verification](docs/ringside.png)
