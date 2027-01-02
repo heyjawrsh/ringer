@@ -30,8 +30,14 @@ class NudgeHookTests(unittest.TestCase):
         self.home.mkdir()
         self.ringer_home.mkdir()
 
-    def run_hook(self, mode: str, payload: object | str) -> subprocess.CompletedProcess[str]:
+    def run_hook(
+        self, mode: str, payload: object | str, marker: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
+        # A Ringer worker may be the one running this suite.
+        env.pop("RINGER_WORKER", None)
+        if marker is not None:
+            env["RINGER_WORKER"] = marker
         env["HOME"] = str(self.home)
         env["RINGER_HOME"] = str(self.ringer_home)
         stdin = payload if isinstance(payload, str) else json.dumps(payload)
@@ -146,6 +152,19 @@ class NudgeHookTests(unittest.TestCase):
         files = ["/tmp/a.py", "/tmp/b.py", "/tmp/a.py", "/tmp/b.py", "/tmp/a.py", "/tmp/b.py", "/tmp/a.py"]
         for file_path in files:
             self.assertSilent(self.run_hook("post-edit", self.post_edit_payload(file_path, "session-2")))
+
+    def test_both_events_stay_silent_inside_a_ringer_worker(self) -> None:
+        bash = self.pre_bash_payload("node probe-simulate.mjs")
+        edits = [self.post_edit_payload(f"/tmp/{index}.py") for index in range(8)]
+        for mode, payload in [("pre-bash", bash), *(("post-edit", edit) for edit in edits)]:
+            self.assertSilent(self.run_hook(mode, payload, marker="1"))
+        self.assertEqual([], list(self.ringer_home.iterdir()))
+
+    def test_only_the_value_one_marks_a_worker(self) -> None:
+        for index, marker in enumerate(("", "0", "true")):
+            with self.subTest(marker):
+                payload = self.pre_bash_payload("node probe-simulate.mjs", f"session-{index}")
+                self.assertNudged(self.run_hook("pre-bash", payload, marker=marker), "PreToolUse")
 
     def test_malformed_stdin_exits_zero_silently(self) -> None:
         proc = self.run_hook("pre-bash", "{not json")

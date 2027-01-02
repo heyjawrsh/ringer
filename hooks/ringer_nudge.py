@@ -218,6 +218,9 @@ def run(argv: list[str]) -> int:
     payload = load_stdin_payload()
     if payload is None:
         return 0
+    # Ringer sets this for its workers: they are already routed.
+    if os.environ.get("RINGER_WORKER") == "1":
+        return 0
 
     home = ringer_home()
     session_id = payload.get("session_id")
