@@ -689,6 +689,7 @@ Every community PR that lands in main is credited here — that's a project rule
 - [@heyjawrsh](https://github.com/heyjawrsh) (Joshua Butner) — verification and orchestration work carried on this fork: `run --prove-fail`, the worktree pre-flight and `--reset-worktrees`, run-level integration checks, pilot lanes with in-page approve/reject, foundation rounds with `owns` and `contracts` enforcement, the red-team kit, and shared check helpers
 - [@eazene](https://github.com/eazene) (Ezana Azene) — same-origin checks on the local Ringside HUD, serving worker artifacts sandboxed without following links, and refusing symlinked, hard-linked and non-regular worker logs, so the worker log can no longer make ringer write, read or block outside the task folder; and verifying the eval database server's certificate and host name
 - [@antmcc-hub](https://github.com/antmcc-hub) (Ant McCallum) — the design for per-start token auth on the Ringside HUD, and keeping test runs from leaving a HUD running
+- [@joshpierce](https://github.com/joshpierce) (Joshua Pierce) — the company's legal name in the license notice
 
 Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the philosophy and what gets a PR merged fast. The short version: small and scoped, rebased on current main, every claim backed by an executed test. Authorship is always preserved — where a maintainer pushes a mechanical fix to your branch, you remain the commit author.
 

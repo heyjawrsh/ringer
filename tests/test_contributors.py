@@ -27,6 +27,7 @@ EXCLUDED_AUTHORS = {
     "jonathan edwards",
     "nate jones",
     "blitzmann",
+    "ryan holmes",  # blitzmann's commit name
     "github",
 }
 EXCLUDED_AUTHOR_PREFIXES = ("claude", "cursor")
