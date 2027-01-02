@@ -3,9 +3,10 @@
 #
 # OpenCode has no OS-level sandbox of its own — its --dangerously-skip-permissions
 # flag (required for headless runs) disables ALL of its interactive approval
-# prompts. This wrapper supplies the real containment: writes confined to the
-# task dir, a per-run scratch/cache dir, and OpenCode's own state dirs; full
-# network and reads, except Ringside's sign-in files and its port.
+# prompts. This wrapper confines writes to the task dir, a per-run scratch/cache
+# dir, and OpenCode's own state dirs. It is not a security boundary: a worker can
+# read any file and run any program this account can, and use the network. The
+# only exceptions are Ringside's sign-in files and its port, which are closed.
 #
 # Usage (as a ringer engine bin):
 #   opencode-sandboxed.sh <taskdir> [--no-sandbox] <opencode args...>
