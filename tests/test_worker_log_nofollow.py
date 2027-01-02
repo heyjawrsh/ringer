@@ -366,7 +366,7 @@ class WorkerLogNoFollowTests(unittest.TestCase):
                 self.assertEqual(run.stderr.decode().splitlines(),
                                  [f"[ringer.py] worker log refused ({reason}): task"])
                 prefix = "READ-ONLY LOG\n" if kind == "readonly" else ""
-                contexts = [] if reported_model else [prefix + "FAIL: planted log"]
+                contexts = [] if reported_model else ["FAIL: planted log"]
                 self.assertEqual(result["contexts"], contexts)
                 self.assertEqual(ringer.tail_file_text(log, 4096), prefix)
                 self.assertEqual(task["deliverables"], [])
