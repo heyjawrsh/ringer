@@ -61,6 +61,13 @@ class CommandPlaceholderTests(unittest.TestCase):
             with self.subTest(model):
                 self.assertEqual([model, f"{model}:do it"], build("{model}", "{model}:{spec}", model=model))
 
+    def test_backslashes_in_values_are_kept(self) -> None:
+        spec, taskdir = r"a\\b \n \1 \g<0>", r"/tmp/a\b\\c"
+        self.assertEqual(
+            [spec, f"--dir={taskdir}", f"{taskdir}:{spec}"],
+            build("{spec}", "--dir={taskdir}", "{taskdir}:{spec}", spec=spec, taskdir=taskdir),
+        )
+
     def test_every_placeholder_in_an_item_is_filled(self) -> None:
         self.assertEqual(
             ["--dir=/tmp/t", "sonnet:do it", "do itdo it", "do it /tmp/t sonnet /tmp/t"],
