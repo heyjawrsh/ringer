@@ -4737,10 +4737,12 @@ def prune_artifact_versions(state_dir: Path, versions: list[dict[str, Any]]) -> 
 
 
 def reconcile_artifact_library_dead_runs(state_dir: Path) -> None:
-    active = read_active_runs()
     path = artifact_library_path(state_dir)
     with exclusive_file_lock(path):
         library = read_artifact_library(state_dir)
+        # Runs register before they write the library, so an active list read
+        # after it includes every run that is still alive.
+        active = read_active_runs()
         artifacts = library.get("artifacts", {})
         if not isinstance(artifacts, dict):
             return
