@@ -13660,6 +13660,7 @@ def build_worker_command(
 ) -> list[str]:
     access_args = engine.full_access_args if full_access else engine.sandbox_args
     resolved_model = model or engine.model_default
+    values = {"{taskdir}": str(taskdir), "{spec}": spec, "{model}": resolved_model}
     command = [engine.bin]
     for item in engine.args_template:
         if item == "{access_args}":
@@ -13678,10 +13679,9 @@ def build_worker_command(
         if item == "{full_access_args}":
             command.extend(engine.full_access_args)
             continue
+        # One pass: chained replaces would also rewrite placeholder text inside a value.
         command.append(
-            item.replace("{taskdir}", str(taskdir))
-            .replace("{spec}", spec)
-            .replace("{model}", resolved_model)
+            re.sub(r"\{(?:taskdir|spec|model)\}", lambda match: values[match.group()], item)
         )
     return command
 
