@@ -3,9 +3,9 @@
 #
 # OpenCode has no OS-level sandbox of its own — its --dangerously-skip-permissions
 # flag (required for headless runs) disables ALL of its interactive approval
-# prompts. This wrapper supplies the real containment: full network and reads,
-# writes confined to the task dir, a per-run scratch/cache dir, and OpenCode's
-# own state dirs.
+# prompts. This wrapper supplies the real containment: writes confined to the
+# task dir, a per-run scratch/cache dir, and OpenCode's own state dirs; full
+# network and reads, except Ringside's sign-in files and its port.
 #
 # Usage (as a ringer engine bin):
 #   opencode-sandboxed.sh <taskdir> [--no-sandbox] <opencode args...>
@@ -80,6 +80,24 @@ fi
 
 TASKDIR_REAL="$(cd "$TASKDIR" && pwd -P)"
 
+# The real path of the Ringer home, as ringer_home() in ringer.py finds it. It may
+# not exist yet, so resolve the deepest folder that does and keep the rest.
+resolve_ringer_home() {
+  local path="${RINGER_HOME:-}" rest="" real
+  [[ "$path" == *[![:space:]]* ]] || path="$HOME/.ringer"
+  case "$path" in "~"|"~/"*) path="$HOME${path#\~}" ;; esac
+  [[ "$path" == /* ]] || path="$PWD/$path"
+  # The closing slash keeps $() from eating a newline at the end of the path.
+  until real="$(cd -P "${path:-/}" 2>/dev/null && printf '%s/' "$PWD")"; do
+    while [[ "$path" == */ ]]; do path="${path%/}"; done
+    rest="/${path##*/}$rest"
+    path="${path%/*}"
+  done
+  real="${real%/}"
+  RINGER_HOME_REAL="${real%/}$rest"
+}
+resolve_ringer_home
+
 # Per-run scratch root — becomes both TMPDIR and XDG_CACHE_HOME for OpenCode, so
 # we never have to open all of /private/tmp or ~/.cache to the sandboxed agent.
 # Resolve to the real path (/var/folders symlinks to /private/var/folders);
@@ -107,7 +125,22 @@ cat > "$PROFILE" <<'SBEOF'
   (literal "/dev/null")
   (literal "/dev/dtracehelper")
   (literal "/dev/tty"))
+; Ringside's token and launch page sign any request, a pilot approval included.
+(deny file-read-data
+  (regex (string-append "^" (regex-quote (param "RINGER_HOME"))
+    "/(hud-token|ringside-open)-[^/]*$")))
 SBEOF
+
+# Close each Ringside port. "localhost" misses ::ffff:127.0.0.1, which also reaches
+# 127.0.0.1, so IPv6 is closed for every host on that port. Keep tcp4 and tcp6:
+# next to a tcp6 rule, a plain "tcp" one misses IPv4 on some ports.
+for token in "$RINGER_HOME_REAL"/hud-token-*; do
+  port="${token##*/hud-token-}"
+  # Seatbelt rejects the whole profile for a port it cannot parse.
+  if [[ "$port" =~ ^[123456789][0123456789]{0,4}$ ]] && [ "$port" -le 65535 ]; then
+    printf '(deny network-outbound (remote tcp4 "localhost:%s") (remote tcp6 "*:%s"))\n' "$port" "$port" >> "$PROFILE"
+  fi
+done
 
 export TMPDIR="$SCRATCH"
 export XDG_CACHE_HOME="$SCRATCH/cache"
@@ -122,6 +155,7 @@ set +e
   -D "OC_SHARE=$HOME/.local/share/opencode" \
   -D "OC_STATE=$HOME/.local/state/opencode" \
   -D "OC_CONFIG=$HOME/.config/opencode" \
+  -D "RINGER_HOME=$RINGER_HOME_REAL" \
   -f "$PROFILE" "$OPENCODE_BIN" "$@" < /dev/null
 status=$?
 set -e
