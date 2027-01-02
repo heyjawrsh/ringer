@@ -108,6 +108,8 @@ class DeliverableTests(unittest.TestCase):
             eval=EvalConfig(backend="jsonl", jsonl_path=self.root / "eval.jsonl"),
             engines={"mock": self.engine},
             artifact=self.artifact,
+            # These specs are code the engine runs, so the worker role note stays off.
+            worker_role_note=False,
         )
 
     def restore_env(self) -> None:

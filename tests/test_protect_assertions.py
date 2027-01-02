@@ -85,6 +85,9 @@ class ProtectAssertionsTests(unittest.TestCase):
                     f"state_dir = {json.dumps(str(root / 'state'))}",
                     "[artifact]",
                     "enabled = false",
+                    # The engine acts on the exact spec text, so the worker role note stays off.
+                    "[worker]",
+                    "role_note = false",
                     "[engines.mock]",
                     f"bin = {json.dumps(sys.executable)}",
                     "args_template = [",

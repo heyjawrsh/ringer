@@ -898,6 +898,18 @@ class SteeringProfile:
     rules: tuple[SteeringRule, ...]
 
 
+WORKER_ROLE_NOTE = (
+    "[Worker role: added by ringer.py]\n"
+    "You are the worker for the one task below. You were already chosen for it and you are "
+    "already running. Nobody is standing by to answer questions, so carry the task through to "
+    "the end on your own. Material about Ringer, swarms, manifests or other agent workflows "
+    "describes how other sessions are run, whether you meet it in this repository or your own "
+    "tools offer it as a skill or playbook. Unless the task below is about that material itself, "
+    "leave it unloaded, and do not plan or start work for other agents. Your whole job is the "
+    "task below.\n"
+    "[End worker role]"
+)
+
 STEERING_STATUSES = {"candidate", "confirmed", "refuted", "stale-pending-reverify"}
 STEERING_AUDIENCES = {"driver", "worker"}
 STEERING_RULE_HEADING_RE = re.compile(r"^## R\d+ · ([^\n]+?)\s*$", re.MULTILINE)
@@ -1173,6 +1185,7 @@ class AppConfig:
     engine_bin_diagnostics: tuple[EngineBinDiagnostic, ...] = ()
     decisions: DecisionsConfig = field(default_factory=DecisionsConfig)
     reuse_open_tab: bool = True
+    worker_role_note: bool = True
 
     @classmethod
     def load(cls, path: Path | None = None) -> "AppConfig":
@@ -1206,6 +1219,7 @@ class AppConfig:
         )
         artifact_config = load_artifact_config(data.get("artifact"), state_dir)
         update_config = load_update_config(data.get("update"))
+        worker_role_note = load_worker_role_note(data.get("worker"))
         try:
             steering_config = load_steering_config(data.get("steering"))
         except Exception:
@@ -1234,6 +1248,7 @@ class AppConfig:
             update=update_config,
             engine_bin_diagnostics=engine_bin_diagnostics,
             decisions=decisions_config,
+            worker_role_note=worker_role_note,
         )
 
 
@@ -1810,6 +1825,20 @@ def load_hud_port(raw: Any) -> int:
     if port <= 0:
         raise ValueError("hud.port must be positive")
     return port
+
+
+def load_worker_role_note(raw: Any) -> bool:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("worker must be a TOML table")
+    role_note = raw.get("role_note", True)
+    if not isinstance(role_note, bool):
+        raise ValueError(
+            "worker.role_note must be true or false, "
+            f"got {type(role_note).__name__} {role_note!r}"
+        )
+    return role_note
 
 
 def configured_engine_names(raw: Any) -> tuple[str, ...]:
@@ -12742,10 +12771,11 @@ class RingerRunner:
                     "but config allow_full_access is false"
                 ),
             )
+        role_note = f"{WORKER_ROLE_NOTE}\n\n" if self.config.worker_role_note else ""
         cmd = build_worker_command(
             engine,
             taskdir=runtime.taskdir,
-            spec=spec,
+            spec=role_note + spec,
             full_access=runtime.task.full_access,
             engine_args=runtime.task.engine_args,
             model=runtime.task.model,
@@ -12782,7 +12812,7 @@ class RingerRunner:
                     cmd = build_worker_command(
                         engine,
                         taskdir=runtime.taskdir,
-                        spec=injected_spec,
+                        spec=role_note + injected_spec,
                         full_access=runtime.task.full_access,
                         engine_args=runtime.task.engine_args,
                         model=runtime.task.model,
@@ -12797,14 +12827,11 @@ class RingerRunner:
                 runtime.steering = steering_state
         with self.lock:
             runtime.last_worker_command = list(cmd)
-        display_cmd = [
-            (
-                part.replace(command_spec, "[request packet omitted]")
-                if runtime.task.redact_spec and command_spec in part
-                else part
-            )
-            for part in cmd
-        ]
+        display_cmd = cmd
+        if runtime.task.redact_spec:
+            # The whole prompt first: a short spec's words also occur in the role note.
+            hidden = f"{re.escape(role_note + command_spec)}|{re.escape(command_spec)}"
+            display_cmd = [re.sub(hidden, "[request packet omitted]", part) for part in cmd]
         capture = RollingBytes(max_bytes=1_000_000)
 
         @contextlib.asynccontextmanager
@@ -12841,6 +12868,7 @@ class RingerRunner:
             try:
                 child_env = os.environ.copy()
                 child_env["TERM"] = "dumb"
+                child_env["RINGER_WORKER"] = "1"
                 try:
                     import pty
 

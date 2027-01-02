@@ -38,6 +38,10 @@ class UnattendedRunTests(unittest.TestCase):
                     'backend = "jsonl"',
                     f"jsonl_path = {json.dumps(str(self.root / 'runs.jsonl'))}",
                     "",
+                    # These specs are code the engine runs, so the worker role note stays off.
+                    "[worker]",
+                    "role_note = false",
+                    "",
                     "[engines.fixture]",
                     'bin = "/bin/sh"',
                     f"args_template = {json.dumps(['-c', '{spec}'])}",

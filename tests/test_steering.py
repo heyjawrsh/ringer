@@ -534,11 +534,12 @@ class SteeringIntegrationFailOpenTests(unittest.IsolatedAsyncioTestCase):
             )
             runtime = runner.runtimes[0]
             injected_specs: list[str] = []
+            note = f"{ringer.WORKER_ROLE_NOTE}\n\n"
             original_build_worker_command = ringer.build_worker_command
 
             def recording_build_worker_command(*args: object, **kwargs: object) -> list[str]:
                 spec = kwargs.get("spec")
-                if isinstance(spec, str) and spec.startswith("[Steering profile "):
+                if isinstance(spec, str) and spec.startswith(f"{note}[Steering profile "):
                     injected_specs.append(spec)
                 return original_build_worker_command(*args, **kwargs)  # type: ignore[arg-type]
 
@@ -552,7 +553,7 @@ class SteeringIntegrationFailOpenTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(2, len(injected_specs))
             self.assertTrue(
                 all(
-                    spec.startswith("[Steering profile openrouter/z-ai/glm-5.2")
+                    spec.startswith(f"{note}[Steering profile openrouter/z-ai/glm-5.2")
                     for spec in injected_specs
                 )
             )

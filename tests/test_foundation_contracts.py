@@ -65,6 +65,10 @@ class FoundationContractTests(unittest.TestCase):
                     "[artifact]",
                     "enabled = false",
                     "",
+                    # The engine acts on the exact spec text, so the worker role note stays off.
+                    "[worker]",
+                    "role_note = false",
+                    "",
                     "[engines.mock]",
                     'bin = "/bin/sh"',
                     "args_template = [",
