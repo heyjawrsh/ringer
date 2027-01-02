@@ -177,7 +177,9 @@
         (a, b) =>
           (a.state === "live" ? 0 : 1) - (b.state === "live" ? 0 : 1) ||
           (num(b.mtime) * 1000 || Date.parse(b.started_at) || 0) -
-            (num(a.mtime) * 1000 || Date.parse(a.started_at) || 0),
+            (num(a.mtime) * 1000 || Date.parse(a.started_at) || 0) ||
+          // The server's order changes on every write; equal start times must not.
+          a.run_id.localeCompare(b.run_id),
       );
   }
   const matches = (run, search) =>
@@ -325,15 +327,22 @@
   function renderPilot(run) {
     state.pilotRun = run && paused(run) ? run : null;
     $("pilot-review").hidden = !state.pilotRun;
+    const decision = state.pilotRun && pilotDecision(run),
+      key = decision?.key || "";
+    if (state.pilotKey !== key) {
+      // The note and message belong to the pause they were made in.
+      const left = state.pilotDecisions.get(state.pilotKey);
+      if (left) left.note = left.error = "";
+      state.pilotKey = key;
+      $("pilot-note").value = "";
+    }
     if (!state.pilotRun) return;
+    // Keep an unchosen run selected, so no other run takes its place under the buttons.
+    if (!state.runs.some((r) => r.run_id === state.runId))
+      state.runId = run.run_id;
     const { task, since, wait_s, revisions, last_note } = run.pilot,
-      decision = pilotDecision(run),
       waited = (Date.now() - Date.parse(since)) / 1000,
       status = decision.error || (decision.done ? "Decision recorded." : "");
-    if (state.pilotKey !== decision.key) {
-      state.pilotKey = decision.key;
-      $("pilot-note").value = decision.note;
-    }
     replace($("pilot-task"), esc(task));
     replace(
       $("pilot-facts"),
