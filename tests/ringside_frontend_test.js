@@ -63,7 +63,9 @@ function environment(payload, native = false, auth = {}) {
     replaceChildren(...children) {
       this.children = children;
     }
-    focus() {}
+    focus() {
+      document.activeElement = this;
+    }
     showModal() {
       this.open = true;
     }
@@ -164,6 +166,7 @@ function environment(payload, native = false, auth = {}) {
   for (const source of sources)
     vm.runInContext(source, context, { timeout: 1000 });
   return {
+    document,
     el,
     timers,
     calls,
@@ -647,6 +650,62 @@ const data = {
   await settle();
   assert.equal(refused.sent().length, 2);
   assert.equal(refused.el("pilot-status").innerHTML, "Decision recorded.");
+
+  // The message and the note belong to one run and one pause.
+  const first = { ...pausedRun, run_id: "a", run_name: "First" };
+  const second = { ...pausedRun, run_id: "b", run_name: "Second" };
+  const pair = await openPilot(first);
+  const serve = async (...runs) => {
+    pair.served["/api/runs"] = { runs };
+    pair.timers.find((t) => t.ms === 250).fn();
+    await settle();
+  };
+  const message = () =>
+    pair.el("pilot-status").hidden ? "" : pair.el("pilot-status").innerHTML;
+  const missing = "Add a note to send it back.";
+  // No run is chosen: runs that start together swap places in the server's answer on every write.
+  await serve(first, second);
+  const target = pair.el("run-name").textContent;
+  pair.click({ pilot: "revise" });
+  // At once: nothing is awaited between the click and these checks.
+  assert.equal(message(), missing);
+  assert.equal(pair.document.activeElement, pair.el("pilot-note"));
+  for (const order of [[second, first], [first, second]]) {
+    await serve(...order);
+    assert.equal(pair.el("run-name").textContent, target, "another run took its place");
+    assert.equal(message(), missing);
+    assert.match(pair.el("run-picker").innerHTML, /First[\s\S]*Second/);
+  }
+  // A newer run does not take the block's place either.
+  const newer = { ...second, run_id: "c", started_at: new Date(Date.now() + 5000).toISOString() };
+  await serve(newer, first, second);
+  assert.equal(pair.el("run-name").textContent, target);
+  // Another run's block is clean, and so is this one on return.
+  for (const id of ["b", "a", "b", "a"]) {
+    pair.click({ run: id });
+    assert.equal(message(), "", `message carried to ${id}`);
+    assert.equal(pair.el("pilot-note").value, "", `note carried to ${id}`);
+    pair.click({ pilot: "revise" });
+    assert.equal(message(), missing);
+    pair.input("pilot-note", `for ${id}`);
+    pair.el("pilot-note").value = `for ${id}`;
+  }
+  // The block hides for a redo; the same pause or a new one then starts clean.
+  for (const again of [first, { ...first, pilot: { ...first.pilot, since: now } }]) {
+    pair.input("pilot-note", "");
+    pair.click({ pilot: "revise" });
+    assert.equal(message(), missing);
+    pair.input("pilot-note", "Darker");
+    pair.el("pilot-note").value = "Darker";
+    await serve({ ...first, tasks: [{ key: "hero", status: "running" }] });
+    assert.equal(pair.el("pilot-review").hidden, true);
+    await serve(again);
+    assert.equal(pair.el("pilot-review").hidden, false);
+    assert.equal(message(), "", "message carried across a redo");
+    assert.equal(pair.el("pilot-note").value, "", "note carried across a redo");
+    pair.click({ pilot: "revise" });
+    assert.equal(pair.sent().length, 0, "sent an old note");
+  }
 
   // U5: three labelled buttons and a labelled field, all inside the fieldset that disables them.
   const [html, css] = ["ringside.html", "ringside.css"].map((name) =>
