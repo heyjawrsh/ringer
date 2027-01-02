@@ -3248,6 +3248,8 @@ class WorkerResult:
     tokens: int | None
     error: str | None = None
     reported_model: str | None = None
+    # fstat of the log just before the worker's output and just after it.
+    output_span: tuple[os.stat_result, os.stat_result] | None = None
 
 
 @dataclass(frozen=True)
@@ -12266,7 +12268,9 @@ class RingerRunner:
                         # The policy is calibrated on first-attempt evidence only.
                         skip_retry = attempt == 1 and self._should_skip_retry(runtime, verify, verdict)
                         if not skip_retry:
-                            failure_context = build_failure_context(runtime.log_path, verify.raw_output_excerpt)
+                            failure_context = build_failure_context(
+                                runtime.log_path, verify.raw_output_excerpt, worker.output_span
+                            )
                             current_spec = build_retry_spec(runtime.task.spec, failure_context)
                             continue
                     with self.lock:
@@ -12813,11 +12817,11 @@ class RingerRunner:
                 raise WorkerLogRefused("unwritable") from exc
             try:
                 async with AsyncFileCloser(log_fh):
-                    yield log_fh
+                    yield fd, log_fh
             except OSError as exc:
                 raise WorkerLogRefused("unwritable") from exc
 
-        async with worker_log() as log_fh:
+        async with worker_log() as (log_fd, log_fh):
             if self.config.steering.dir is not None:
                 log_fh.write(steering_line.encode("utf-8", errors="replace"))
             header = (
@@ -12828,6 +12832,7 @@ class RingerRunner:
             )
             log_fh.write(header.encode("utf-8", errors="replace"))
             log_fh.flush()
+            output_start = os.fstat(log_fd)
             master_fd: int | None = None
             slave_fd: int | None = None
             try:
@@ -12944,6 +12949,7 @@ class RingerRunner:
                 if proc.returncode is not None:
                     self.active_processes.pop(proc.pid, None)
                     close_subprocess_transport(proc)
+            output_end = os.fstat(log_fd)
             output_tail = capture.text()
             tokens = capture.tokens
             reported_model = parse_reported_model(output_tail, engine.model_report_regex)
@@ -12958,6 +12964,7 @@ class RingerRunner:
             timed_out=timed_out,
             tokens=tokens,
             reported_model=reported_model,
+            output_span=(output_start, output_end),
         )
 
     async def _tee_stream(
@@ -14342,12 +14349,40 @@ def looks_like_assistant_text(line: str) -> bool:
     return bool(re.search(r"[A-Za-z]", line))
 
 
-def build_failure_context(log_path: Path, raw_check_output: str) -> str:
-    worker_tail = tail_text(log_path)
-    context = f"{worker_tail}\n{raw_check_output}".strip()
-    if len(context) > 6000:
-        return context[-6000:]
-    return context
+def worker_output_tail(
+    path: Path,
+    span: tuple[os.stat_result, os.stat_result] | None,
+    max_bytes: int = 6000,
+    line_count: int = 40,
+) -> str:
+    """The end of what the worker printed in one attempt, without the lines Ringer
+    wrote around it. Empty when the log is refused or is no longer the same file."""
+    if span is None:
+        return ""
+    start, end = span
+    try:
+        with os.fdopen(open_worker_log(path, os.O_RDONLY), "rb") as log_fh:
+            if not os.path.samestat(start, os.fstat(log_fh.fileno())):
+                return ""
+            offset = max(start.st_size, end.st_size - max_bytes)
+            log_fh.seek(offset)
+            data = log_fh.read(max(0, end.st_size - offset))
+    except (OSError, WorkerLogRefused):
+        return ""
+    return "\n".join(data.decode("utf-8", errors="replace").splitlines()[-line_count:])
+
+
+def build_failure_context(
+    log_path: Path,
+    raw_check_output: str,
+    output_span: tuple[os.stat_result, os.stat_result] | None,
+) -> str:
+    check_output = raw_check_output.strip("\n")
+    worker_tail = worker_output_tail(log_path, output_span).rstrip()
+    if check_output:
+        room = 6000 - len(check_output) - 1
+        worker_tail = worker_tail[max(0, len(worker_tail) - room):]
+    return "\n".join(part for part in (check_output, worker_tail) if part)
 
 
 def build_retry_spec(original_spec: str, failure_context: str) -> str:
