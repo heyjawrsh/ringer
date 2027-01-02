@@ -528,7 +528,7 @@ The top of the page is the run's live results document: what the job is, a progr
 
 **Live runs** shows every swarm, its progress, and a searchable task table. Select a task to inspect its brief, model, harness, attempts, last executed check and raw worker log. A failed check stays visible while its task retries; stopped workers are marked explicitly. **Outputs** keeps each run's result and saved versions together, with a live preview and access to its folder. **Models** shows first-try pass rates alongside task/attempt counts, task-type filtering and a low-sample warning. Expand all signals for the full scoreboard and judgment notes. Compact view keeps live runs and runs needing attention in a small window.
 
-Ringside doesn't show pilot review yet ([#2](https://github.com/heyjawrsh/ringer/issues/2)). Use `./ringer.py approve <run_id>` or `./ringer.py reject <run_id>`. A run whose orchestrator has exited can't take a decision; restart the job instead. The pilot task's worktree, logs and deliverables stay on disk for review.
+A run paused for pilot review counts as needing attention. Select it to approve, reject, or send it back with a note; `./ringer.py approve|reject|revise <run_id>` do the same. A run whose orchestrator has exited can't take a decision; restart the job instead. The pilot task's worktree, logs and deliverables stay on disk for review.
 
 Multiple swarms at once is the designed-for case: run three batches under three identities and Ringside shows all three, live. `--browser` opens a simpler per-run fallback dashboard, and `--no-dashboard` runs headless.
 

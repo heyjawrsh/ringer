@@ -72,6 +72,30 @@
               </div>
               <span id="updated" class="meta"></span>
             </div>
+            <section
+              id="pilot-review"
+              class="panel pilot-review"
+              aria-label="Pilot review"
+              hidden
+            >
+              <h3 id="pilot-task"></h3>
+              <p id="pilot-facts" class="meta"></p>
+              <p id="pilot-last-note" hidden></p>
+              <fieldset id="pilot-controls" class="pilot-controls">
+                <button data-pilot="approve" class="primary">Approve</button
+                ><button data-pilot="reject">Reject</button>
+                <div class="pilot-send">
+                  <label for="pilot-note">Note</label
+                  ><input id="pilot-note" autocomplete="off" /><button
+                    data-pilot="revise"
+                  >
+                    Send back
+                  </button>
+                </div>
+              </fieldset>
+              <p id="pilot-status" role="status" hidden></p>
+              <code id="pilot-cli" class="pilot-cli"></code>
+            </section>
             <div class="run-detail">
               <div id="task-table" class="panel"></div>
               <aside
